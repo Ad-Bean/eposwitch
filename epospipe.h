@@ -236,10 +236,14 @@ public:
         int    autoGainAdjust    = -1;       // 0/1
     };
 
-    static std::string BuildApoFull(const ApoParams& p) {
+    // ★ deviceType：当前活动耳机条目的 DeviceType（"BT" = dongle 2.4G / "USB" = USB 有线）。
+    //   实测：纯有线模式下写死 "BT" 会被服务端拒掉（ProcessUIRequest exception），
+    //   必须与活动记录一致；官方 UI 在纯有线时发的也是 "USB"。
+    static std::string BuildApoFull(const ApoParams& p, const char* deviceType = "BT") {
         std::ostringstream o;
         o << "[{\"requestType\":\"13\",\"SelectedDevice\":[{"
-          << DeviceSel() << ",\"DeviceType\":\"BT\",\"apoParams\":{";
+          << DeviceSel() << ",\"DeviceType\":\"" << (deviceType && *deviceType ? deviceType : "BT")
+          << "\",\"apoParams\":{";
         o << "\"directSoundEnabled\":" << (p.directSound      < 0 ? std::string("null") : std::to_string(p.directSound)) << ",";
         o << "\"micMetersEnabled\":"  << (p.micMetersEnabled  < 0 ? std::string("null") : std::to_string(p.micMetersEnabled)) << ",";
         o << "\"micNrPreset\":"       << (p.micNrPreset       < 0 ? std::string("null") : std::to_string(p.micNrPreset)) << ",";

@@ -104,6 +104,12 @@ struct AppState {
     bool        appPickOpen = false;  // 预设下拉展开
     int         appPickHover = -1;
 
+    // NVIDIA Broadcast 当前绑定的物理麦克风（只读自它的日志，见 main.cpp）
+    // Broadcast 按设备名锁定输入、不跟随 Windows 默认设备，也没有公开 API，
+    // 所以只能这样"如实显示"，并在设备消失时给出提示。
+    std::wstring bcastInput;
+    bool         bcastInputOk = true;   // 该设备是否还在录音端点列表里
+
     // 设置项（main.cpp 负责读写 settings.ini）
     bool setAutoSwitch   = true;  // 自动切换输出设备
     bool setBattAlert    = true;  // 低电量提醒
@@ -114,6 +120,7 @@ struct AppState {
     bool setHotkeys      = true;  // 启用全局快捷键
     bool setVolOsd       = false; // 音量 OSD 浮层（Windows 自带，默认关）
     bool setAlwaysOnTop  = false; // 窗口置顶（压住其他窗口，默认关）
+    bool setRecAuto      = false; // 录音设备自动切换（EPOS 在线用耳机麦）
 
     // 全局快捷键的显示副本（main.cpp 每次定时器刷新）
     struct HkView { std::wstring text; bool ok = true; };
@@ -355,7 +362,7 @@ struct Layout {
     int appPickY = 0, appPickH = 0, appPickItemH = 0;
 
     // 设置页
-    int setY = 0, setRowH = 54, setN = 9;
+    int setY = 0, setRowH = 54, setN = 10;
     int setLangTitleY = 0, setLangY = 0, setLangRowH = 38;
     int setHkTitleY = 0, setHkY = 0, setHkRowH = 38;
     int setInfoTitleY = 0, setInfoY = 0;
@@ -537,7 +544,7 @@ inline Layout ComputeLayout(const AppState& st) {
     // 绘制与命中都必须走这几个 y，别在页面里自己加偏移。
     L.setY = L.viewY + pad - L.scroll + L.titleH;
     L.setRowH = SC(54);
-    L.setN = 9;
+    L.setN = 10;
     L.setLangTitleY = L.setY + L.setN * L.setRowH + SC(m.blockGap);
     L.setLangRowH = SC(38);
     L.setLangY = L.setLangTitleY + L.titleH;
@@ -793,7 +800,10 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
                 RectF sr((REAL)(L.contentX + L.contentW - L.segW), (REAL)ry,
                          (REAL)L.segW, (REAL)SC2(26));
                 if (InRect(sr, p)) {
-                    int nOpt = (kinds[k] == SEG_VOICE) ? 3 : (kinds[k] == SEG_NR ? 4 : 2);
+                    // ★ 必须与 DrawSound 里的选项数一致：
+                    //   语音增强已从 3 档（关/暖/清晰）改为 2 档（关/开），
+                    //   这里若还是 3，"开"半区会被算成 index=2 → 永远点不开。
+                    int nOpt = (kinds[k] == SEG_NR) ? 4 : 2;
                     REAL gap = 2;
                     REAL optW = (sr.Width - gap * (nOpt - 1)) / nOpt;
                     int idx = (int)((p.x - sr.X) / (optW + gap));

@@ -8,6 +8,32 @@ namespace eui2 {
 
 using namespace eui;   // 引入主题与绘制工具
 
+// ---------------- 连接方式（HSConnection）显示 ----------------
+// 实测取值（EPOS H3PRO，2026-12）：
+//   Dongle / USB-BT → 2.4 GHz 无线（USB 收发器链路）
+//   USB / Wired     → USB 线直连
+//   BT / Bluetooth  → 蓝牙直连
+// 老代码只认 "Dongle"，其余一律当"蓝牙" —— 插 USB 线时会显示成蓝牙。
+inline bool LinkIsDongle(const eposdev::DeviceInfo& d) {
+    return d.hsConnection == L"Dongle" || d.hsConnection == L"USB-BT";
+}
+inline bool LinkIsWired(const eposdev::DeviceInfo& d) {
+    return d.hsConnection == L"USB" || d.hsConnection == L"Wired" ||
+           _wcsicmp(d.hsConnection.c_str(), L"Wired") == 0 ||
+           (d.hsConnection.empty() && d.deviceTypeStr == L"USB");
+}
+inline std::wstring LinkShort(const AppState& st, const eposdev::DeviceInfo& d) {
+    if (LinkIsDongle(d)) return L"2.4G";
+    if (LinkIsWired(d))  return st.T(L"有线", L"Wired");
+    return st.T(L"蓝牙", L"Bluetooth");
+}
+inline std::wstring LinkLong(const AppState& st, const eposdev::DeviceInfo& d) {
+    if (LinkIsDongle(d)) return L"2.4 GHz";
+    if (LinkIsWired(d))  return st.T(L"USB 有线", L"USB wired");
+    return st.T(L"蓝牙", L"Bluetooth");
+}
+
+
 // ---------------- 通用小部件 ----------------
 
 // 区块标题
@@ -102,7 +128,12 @@ inline void DrawSidebar(Graphics& g, AppState& st) {
         }
         if (d) {
             std::wstring nm = d->deviceDisplayName.empty() ? L"EPOS" : d->deviceDisplayName;
-            line = nm + ((d->hsConnection == L"Dongle") ? L" · 2.4G" : L" · BT");
+            // "EPOS H3PRO (WIRED) · 有线" 读着重复：去掉 (WIRED) 后缀，只留 "EPOS H3PRO · 有线"
+            if (LinkIsWired(*d)) {
+                size_t p = nm.find(L" (");
+                if (p != std::wstring::npos) nm = nm.substr(0, p);
+            }
+            line = nm + L" · " + LinkShort(st, *d);
         } else {
             line = st.T(L"输出: ", L"Out: ");
             if (st.endpoints)
@@ -117,7 +148,7 @@ inline void DrawSidebar(Graphics& g, AppState& st) {
             // 连接状态点（2.4G 绿 / 蓝牙黄）
             // 文字视觉中心实测在 outY+8.5（10px 字体），点跟着文字走
             Dot(g, foot.X + (REAL)S(6), (REAL)(L.outY + S(8)) + (REAL)0.5f, (REAL)S(3),
-                (d->hsConnection == L"Dongle") ? t.success : t.warn);
+                (LinkIsDongle(*d) || LinkIsWired(*d)) ? t.success : t.warn);
             tx = foot.X + (REAL)S(14);
         }
         TextLeft(g, tx, (REAL)L.outY, line.c_str(), fOut,
@@ -431,7 +462,7 @@ inline void DrawOverview(Graphics& g, AppState& st) {
                      ICON_HEADSET, Color(255, 255, 255, 255));
             TextLeft(g, dr.X + (REAL)S(46), dr.Y + (REAL)S(8),
                      dv.deviceDisplayName.c_str(), fDev, t.text);
-            std::wstring sub = (dv.hsConnection == L"Dongle") ? L"2.4 GHz" : st.T(L"蓝牙", L"Bluetooth");
+            std::wstring sub = LinkShort(st, dv);
             if (dv.battery >= 0) sub += L" · " + std::to_wstring(dv.battery) + L"%";
             TextLeft(g, dr.X + (REAL)S(46), dr.Y + (REAL)S(26), sub.c_str(), fDevS, t.textDim);
             iy += S(52);
@@ -498,8 +529,16 @@ inline void DrawOverview(Graphics& g, AppState& st) {
         rows.push_back({ st.T(L"降噪", L"Noise reduction"), anc });
         rows.push_back({ st.T(L"侧音", L"Sidetone"),
                          dev->sideToneGain >= 0 ? std::to_wstring(dev->sideToneGain) : L"—" });
-        rows.push_back({ st.T(L"连接方式", L"Connection"),
-                         (dev->hsConnection == L"Dongle") ? L"2.4 GHz" : st.T(L"蓝牙", L"Bluetooth") });
+        // 有线 + dongle 同时插着时，服务端固定走 dongle 链路（音频/控制都走 2.4G），
+        // 有线那条只是历史存档（电量/参数不刷新）。把"USB 线已接"标出来，
+        // 否则用户插着线看到"2.4 GHz"会以为状态不对。
+        bool cable = false;
+        for (const auto& d : st.devices)
+            if (d.IsHeadset() && LinkIsWired(d)) { cable = true; break; }
+        std::wstring conn = LinkLong(st, *dev);
+        if (cable && LinkIsDongle(*dev))
+            conn += st.T(L" · USB 线已接", L" · USB cable");
+        rows.push_back({ st.T(L"连接方式", L"Connection"), conn });
         rows.push_back({ st.T(L"固件", L"Firmware"),
                          dev->firmwareVersion.empty() ? L"—" : dev->firmwareVersion });
     } else if (st.eposOnline && dev && dev->IsDongle()) {
@@ -682,10 +721,12 @@ inline void DrawSound(Graphics& g, AppState& st) {
                      L"模拟环绕包围感，看片更沉浸；听音乐可能变糊",
                      L"Simulated surround for movies; can smear music",
                      { st.T(L"关",L"Off"), st.T(L"开",L"On") }, st.sound.surround3D ? 1 : 0 });
+    // ★ 语音增强只有开/关两态（对应设备字段 micEqEnabled）。
+    //   以前做成了 关/暖/清晰 三档，但底层只存 bool，选"暖"界面永远显示"清晰"。
     segs.push_back({ SEG_VOICE, L"语音增强", L"Voice enhance",
-                     L"抬中频，让队友说话更容易听清",
-                     L"Lifts mids so voices cut through",
-                     { st.T(L"关",L"Off"), st.T(L"暖",L"Warm"), st.T(L"清晰",L"Clear") }, st.sound.voiceEnhance ? 2 : 0 });
+                     L"启用麦克风侧的语音增强（与麦克风 EQ 配合）",
+                     L"Turns on mic-side voice enhancement (works with the mic EQ)",
+                     { st.T(L"关",L"Off"), st.T(L"开",L"On") }, st.sound.voiceEnhance ? 1 : 0 });
     segs.push_back({ SEG_DIRECT, L"直达声", L"Direct sound",
                      L"跳过部分音效处理，声音更直接、更少延迟",
                      L"Bypasses extra processing: more direct, lower latency",
@@ -1183,13 +1224,40 @@ inline void DrawDevices(Graphics& g, AppState& st) {
         std::wstring sub;
         switch (ep.kind) {
         case KIND_BT:      sub = st.T(L"蓝牙", L"Bluetooth"); break;
-        case KIND_EPOS:    sub = isCapture ? st.T(L"2.4 GHz 无线耳机麦克风", L"2.4 GHz headset mic")
-                                           : st.T(L"2.4 GHz 无线耳机", L"2.4 GHz wireless headset"); break;
+        case KIND_EPOS: {
+            // 端点属于哪条链路看名字：dongle 的端点带 "Dongle"，
+            // 有线耳机/耳麦端点不带（Headset Earphone (EPOS H3PRO)）。
+            bool dng = ep.name.find(L"Dongle") != std::wstring::npos;
+            if (dng) sub = isCapture ? st.T(L"2.4 GHz 无线耳机麦克风", L"2.4 GHz headset mic")
+                                     : st.T(L"2.4 GHz 无线耳机", L"2.4 GHz wireless headset");
+            else     sub = isCapture ? st.T(L"耳机麦克风（USB 有线）", L"Headset mic (USB wired)")
+                                     : st.T(L"耳机（USB 有线）", L"Headset (USB wired)");
+            break;
+        }
         case KIND_REALTEK: sub = st.T(L"主板声卡", L"Mainboard audio"); break;
         case KIND_VIRTUAL: {
             // 虚拟设备也分种类，别都叫"虚拟"
-            if (ep.name.find(L"Broadcast") != std::wstring::npos)
+            if (ep.name.find(L"Broadcast") != std::wstring::npos) {
                 sub = st.T(L"虚拟设备 · AI 降噪链", L"Virtual · AI noise cleanup");
+                // Broadcast 的物理输入是它自己锁定的（按设备名），Windows 层看不到，
+                // 这里把它日志里记录的真实输入如实显示出来 —— 否则用户会以为
+                // "默认录音是我的耳机"，实际 Broadcast 还在啃主板麦。
+                if (!st.bcastInput.empty() && isCapture) {
+                    std::wstring nm = st.bcastInput;
+                    // 去掉 "Microphone (" ... ")" 这类通用前缀，省宽度
+                    size_t lp = nm.find(L'('), rp = nm.rfind(L')');
+                    if (lp != std::wstring::npos && rp != std::wstring::npos && rp > lp + 1) {
+                        std::wstring outer = nm.substr(0, lp);
+                        while (!outer.empty() && outer.back() == L' ') outer.pop_back();
+                        if (_wcsicmp(outer.c_str(), L"Microphone") == 0 ||
+                            _wcsicmp(outer.c_str(), L"麦克风") == 0)
+                            nm = nm.substr(lp + 1, rp - lp - 1);
+                    }
+                    sub += st.bcastInputOk
+                             ? st.T(L"  ·  输入：", L"  ·  input: ") + nm
+                             : st.T(L"  ·  输入已断开：", L"  ·  input missing: ") + nm;
+                }
+            }
             else if (ep.name.find(L"High Definition") != std::wstring::npos)
                 sub = st.T(L"HDMI / DP 音频", L"HDMI / DP audio");
             else
@@ -1532,7 +1600,7 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         const wchar_t* hzh; const wchar_t* hen;
         bool val;
     };
-    Row rows[9] = {
+    Row rows[10] = {
         { L"开机自动启动", L"Launch at sign-in",
           L"登录 Windows 后自动在托盘运行", L"Start silently in the tray after you sign in",
           st.setAutostart },
@@ -1562,13 +1630,17 @@ inline void DrawSettings(Graphics& g, AppState& st) {
           L"让窗口压在其他程序上面；默认关，避免挡住全屏游戏和视频",
           L"Keep the window above other apps; off by default so it never covers games or video",
           st.setAlwaysOnTop },
+        { L"录音设备自动切换", L"Auto-switch microphone",
+          L"耳机在线时把默认录音切到耳机麦；NVIDIA Broadcast 不会跟随，需在它里面单独选",
+          L"Use the headset mic as default input while it is on; NVIDIA Broadcast does not follow this",
+          st.setRecAuto },
     };
 
-    bool values[9] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
-                       st.setAutoRestore, st.setBattAlert, st.setAppPreset,
-                       st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop };
+    bool values[10] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
+                        st.setAutoRestore, st.setBattAlert, st.setAppPreset,
+                        st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop, st.setRecAuto };
 
-    for (int k = 0; k < L.setN && k < 9; k++) {
+    for (int k = 0; k < L.setN && k < 10; k++) {
         int ry = L.setY + k * L.setRowH;
         bool hov = (st.hoverId == CID_ACTION && st.actionHint == ACT_SET_TOGGLE &&
                     st.hoverIndex == k);

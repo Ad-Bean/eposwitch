@@ -910,6 +910,10 @@ static bool FindEposHid(std::wstring& pathOut) {
 
 // ---- EPOS 命名管道客户端（取代读日志轮询，可秒级查电量 + 写 APO 参数）----
 static epospipe::Client g_pipe;
+// 当前活动耳机条目的 DeviceType："BT" = dongle 2.4G 链路，"USB" = USB 有线。
+// rt=13 的请求里必须带对，否则服务端在有线模式下会直接拒掉
+// （实测：纯有线时 DeviceType:"BT" → ProcessUIRequest exception / 不生效）。
+static std::string g_eposLinkType = "BT";
 static std::thread    g_pipeThread;
 static std::atomic<bool> g_pipeRun{false};
 static bool           g_pipeReady = false;
@@ -933,6 +937,7 @@ static int  g_sldDrag = -1;         // 正在拖动的滑块 (0=混响 1=噪声�
 static DWORD g_lastDevPoll = 0;
 static DWORD g_lastDevListReq = 0;   // 上次主动请求设备列表（rt=1）的时间
 static bool  g_soundRestorePending = false;  // 启动时把本地音效状态推回设备（只推一次）
+static bool  g_haveLocalSound = false;       // settings.ini 里存过音效 → 本地为准，不从设备回读覆盖
 static DWORD g_soundDirtyAt = 0;             // 音效改动时间（用于防抖落盘）
 
 static int g_battery = -1;
@@ -1070,6 +1075,7 @@ static bool g_autoSwitch = true;
 static bool g_battAlertOn = true;    // 低电量提醒（设置页可关）
 static bool g_restoreOn = true;      // 耳机重连后切回输出
 static bool g_appPresetOn = true;    // 按前台应用自动切预设
+static bool g_recAutoSwitch = false; // 录音设备也跟着耳机走（默认关）
 static bool g_dryRun = false;
 static std::vector<Endpoint> g_eps;   // 播放端点
 static std::vector<Endpoint> g_epc;   // 录音端点
@@ -1265,6 +1271,8 @@ struct AppSettings {
   bool   volOsd      = false;
   // 窗口置顶：默认关（全屏游戏/视频时不该被压住）
   bool   alwaysOnTop = false;
+  // 录音设备自动切换：默认关（会影响所有应用，必须由用户显式开启）
+  bool   recAuto     = false;
 };
 
 static const wchar_t* kRunKey =
@@ -1351,6 +1359,7 @@ static AppSettings LoadSettings() {
       else if (key == "anc_state")     a.ancState    = atoi(val.c_str());
       else if (key == "vol_osd")       a.volOsd      = on;
       else if (key == "always_on_top") a.alwaysOnTop = on;
+      else if (key == "rec_auto")      a.recAuto     = on;
     }
     fclose(f);
   }
@@ -1388,6 +1397,7 @@ static void SaveSettings(const AppSettings& a) {
   fprintf(f, "anc_state=%d\n", a.ancState);
   fprintf(f, "vol_osd=%d\n",   a.volOsd ? 1 : 0);
   fprintf(f, "always_on_top=%d\n", a.alwaysOnTop ? 1 : 0);
+  fprintf(f, "rec_auto=%d\n",      a.recAuto ? 1 : 0);
   fclose(f);
 }
 
@@ -1417,6 +1427,7 @@ static AppSettings CurrentSettings() {
   a.ancState     = g_app.ancState;
   a.volOsd       = g_app.setVolOsd;
   a.alwaysOnTop  = g_app.setAlwaysOnTop;
+  a.recAuto      = g_app.setRecAuto;
   return a;
 }
 
@@ -1438,6 +1449,8 @@ static void ApplySettings(const AppSettings& a) {
   g_hkEnabled = a.hotkeys;
   g_app.setVolOsd = a.volOsd;
   g_app.setAlwaysOnTop = a.alwaysOnTop;
+  g_app.setRecAuto     = a.recAuto;
+  g_recAutoSwitch      = a.recAuto;
   // ANC：dongle 无法主动查询，只能靠拨动时的事件上报；先把上次已知状态摆上去，
   // ancAt=1 作为"来自磁盘、不是本次运行同步的"哨兵（UI 据此改措辞）。
   if (a.ancState == 0 || a.ancState == 1) {
@@ -1454,6 +1467,7 @@ static void ApplySettings(const AppSettings& a) {
   }
   // 音效状态：本地保存的优先（设备不回读 EQ，见 eposdev.h 的说明）
   if (a.soundSaved) {
+    g_haveLocalSound = true;
     for (int i = 0; i < 9; i++) {
       g_app.sound.speakerEq[i] = a.spkEq[i];
       g_app.sound.micEq[i]     = a.micEq[i];
@@ -1681,11 +1695,11 @@ static void ApplySoundToDevice() {
   ap.micHpfEnabled  = -1;
   ap.micFrcEnabled  = -1;
   ap.micFrcPreset   = -1;
-  ap.micNrEnabled   = g_panel.sound.voiceEnhance ? -1 : 0;
+  ap.micNrEnabled   = -1;   // 同上：别拿语音增强去关麦克风降噪
   ap.micNrPreset    = -1;
   ap.micMetersEnabled = -1;
   ap.autoGainAdjust = -1;
-  g_pipe.Request(epospipe::Client::BuildApoFull(ap));
+  g_pipe.Request(epospipe::Client::BuildApoFull(ap, g_eposLinkType.c_str()));
   Log(L"sound applied: eq=[%.2f %.2f ...] rev=%.0f gate=%.0f",
       g_panel.sound.speakerEq[0], g_panel.sound.speakerEq[1],
       g_panel.sound.reverb, g_panel.sound.noiseGate);
@@ -2018,10 +2032,19 @@ static void ResizeToFit(HWND hwnd) {
   SetWindowRgn(hwnd, rgn, TRUE);
 }
 
+static void RefreshBroadcastInput();   // 定义在 AutoDecide 附近
+
 static void UpdateTray() {
   DWORD t0 = GetTickCount();
   g_eps = g_audio.ActiveRender();
   g_epc = g_audio.ActiveCapture();
+  // Broadcast 的物理输入（只读它的日志）+ 该设备是否还在录音端点里
+  RefreshBroadcastInput();
+  g_app.bcastInputOk = g_app.bcastInput.empty();
+  if (!g_app.bcastInput.empty()) {
+    for (auto& e : g_epc)
+      if (e.name == g_app.bcastInput) { g_app.bcastInputOk = true; break; }
+  }
   DWORD t1 = GetTickCount();
   g_probe = ProbeEpos(&g_battery);
   if (g_simBattery >= 0) g_battery = g_simBattery;   // 调试用
@@ -2097,7 +2120,109 @@ static void UpdateTray() {
   }
 }
 
+static std::wstring Utf8ToWide(const std::string& s) {
+  if (s.empty()) return L"";
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+  if (n <= 0) return L"";
+  std::wstring w((size_t)n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+  return w;
+}
+
+// ---------------- NVIDIA Broadcast 的物理输入源（只读）----------------
+// Broadcast 的麦克风输入是它自己"按设备名"锁定的：不跟随 Windows 默认设备，
+// 也没有公开 API 可以查（配置是二进制 common_config.bin）。它唯一外露这条信息的
+// 地方是日志本身：
+//   [AUDCAP] NvAFXCapturePipeline: Endpoint already set : Microphone (Realtek(R) Audio)
+// 所以这里只读最新日志文件的尾部，取最后一次记录。5 秒节流，失败就保持上次的值。
+static void RefreshBroadcastInput() {
+  static DWORD lastTick = 0;
+  DWORD now = GetTickCount();
+  if (lastTick && now - lastTick < 5000) return;
+  lastTick = now;
+
+  static const wchar_t* kDir = L"C:////ProgramData////NVIDIA Corporation////NVIDIA Broadcast////logs";
+  WIN32_FIND_DATAW fd;
+  HANDLE hf = FindFirstFileW((std::wstring(kDir) + L"\\*_info.txt").c_str(), &fd);
+  if (hf == INVALID_HANDLE_VALUE) { return; }   // 没装/没日志：保持原值
+  std::wstring newest;
+  FILETIME best = {};
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    if (CompareFileTime(&fd.ftLastWriteTime, &best) > 0) {
+      best = fd.ftLastWriteTime;
+      newest = fd.cFileName;
+    }
+  } while (FindNextFileW(hf, &fd));
+  FindClose(hf);
+  if (newest.empty()) return;
+
+  std::wstring path = std::wstring(kDir) + L"\\" + newest;
+  FILE* f = _wfopen(path.c_str(), L"rb");
+  if (!f) return;
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  if (sz <= 0) { fclose(f); return; }
+  long start = sz > 262144 ? sz - 262144 : 0;    // 只读尾部 256KB
+  fseek(f, start, SEEK_SET);
+  std::string buf((size_t)(sz - start), '\0');
+  size_t got = fread(&buf[0], 1, buf.size(), f);
+  fclose(f);
+  buf.resize(got);
+
+  std::string name;
+  static const char* kMark = "Endpoint already set : ";
+  size_t pos = buf.rfind(kMark);
+  if (pos != std::string::npos) {
+    pos += strlen(kMark);
+  } else {
+    static const char* kMark2 = "Found device with specified name : ";
+    pos = buf.rfind(kMark2);
+    if (pos == std::string::npos) return;
+    pos += strlen(kMark2);
+  }
+  size_t eol = buf.find_first_of("\r\n", pos);
+  name = buf.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+  while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
+  if (name.empty()) return;
+
+  std::wstring w = Utf8ToWide(name);
+  if (w != g_app.bcastInput) {
+    g_app.bcastInput = w;
+    Log(L"broadcast: physical input -> %ls", w.c_str());
+  }
+}
+
+// 录音设备自动切换：EPOS 耳机在线 → 耳机麦，否则回落到主板麦。
+// ★ NVIDIA Broadcast 这类虚拟麦克风不会跟随这里 —— 它按设备名锁定输入源。
+//   开了这个开关只影响"默认录音设备"，Broadcast 内部仍需手动选。
+static void AutoDecideInput() {
+  if (g_dryRun) return;
+  const Endpoint* want = nullptr;
+  // 优先级与输出侧保持一致：蓝牙耳机 → EPOS 耳机 → 主板声卡。
+  // 只按"EPOS 在线/离线"二分是不够的 —— 同时有蓝牙耳机时会选错。
+  for (auto& e : g_epc) if (e.kind == KIND_BT) { want = &e; break; }
+  if (!want && g_probe == PROBE_ONLINE)
+    for (auto& e : g_epc) if (e.kind == KIND_EPOS) { want = &e; break; }
+  if (!want)
+    for (auto& e : g_epc) if (e.kind == KIND_REALTEK) { want = &e; break; }
+  if (!want) return;
+
+  std::wstring cur = g_audio.DefaultId(eConsole, true);
+  if (cur == want->id) return;
+  static DWORD last = 0;
+  DWORD now = GetTickCount();
+  if (now - last < 900) return;              // 和输出侧一样的防抖
+  if (g_audio.SetDefault(want->id)) {
+    last = now;
+    Log(L"RECSWITCH from=[%ls] to=[%ls]", cur.c_str(), want->id.c_str());
+  }
+}
+
 static void AutoDecide() {
+  // 录音侧有自己的开关，不受"自动切换输出"影响
+  if (g_recAutoSwitch) AutoDecideInput();
+
   if (!g_autoSwitch) return;
   bool uncertain = false;
   const Endpoint* want = g_strategy.Pick(g_eps, g_probe, &uncertain);
@@ -2482,7 +2607,15 @@ static void AncMonitorLoop() {
               if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
             }
           } else if (w8 != 40) {
-            Log(L"anc: unknown w8=%d w2=%d w5=%d (ignored)", w8, w2, w5);
+            // 心跳的占位值不只有 0x28：有线/USB 直连模式下是 60(0x3C)、80、100
+            // （实测 2026-12-23），每 ~1.5 秒一条。以前无脑打日志，日志被刷到
+            // 30 万行。改成「只有值发生变化时记一条」，既留痕又不刷屏。
+            static int lastUnknownW8 = -1;
+            if (w8 != lastUnknownW8) {
+              lastUnknownW8 = w8;
+              Log(L"anc: unknown w8=%d w2=%d w5=%d (heartbeat in this link mode, ignored)",
+                  w8, w2, w5);
+            }
           }
         }
       }
@@ -2640,7 +2773,7 @@ static void CheckAppPreset() {
     for (size_t i = 0; i < g_app.presets.size(); i++) {
       if (g_app.presets[i].key != r.key) continue;
       if (g_app.currentPreset == (int)i) return;   // 已经是这个预设
-      g_app.presets[i].ApplyTo(g_app.sound);
+      eposfx::ApplyPresetTo(g_app.presets[i], g_app.sound);
       g_app.currentPreset = (int)i;
       g_panel.sound = g_app.sound;
       ApplySoundToDevice2();
@@ -2687,7 +2820,7 @@ static void HandleMenuCmd(UINT id) {
   if (id >= IDM_PRESET_BASE && id < IDM_PRESET_BASE + 32) {
     int idx = (int)(id - IDM_PRESET_BASE);
     if (idx >= 0 && idx < (int)g_app.presets.size()) {
-      g_app.presets[idx].ApplyTo(g_app.sound);
+      eposfx::ApplyPresetTo(g_app.presets[idx], g_app.sound);
       g_app.currentPreset = idx;
       g_panel.sound = g_app.sound;
       ApplySoundToDevice2();
@@ -2938,14 +3071,20 @@ static void ApplySoundToDevice2() {
   ap.micHpfEnabled  = -1;
   ap.micFrcEnabled  = -1;
   ap.micFrcPreset   = -1;
-  ap.micNrEnabled   = g_app.sound.voiceEnhance ? -1 : 0;
+  // ★ 不要拿 voiceEnhance 去写 micNrEnabled —— 那是"麦克风处理 → 降噪"的开关，
+  //   两者无关。旧代码在「语音增强=关」时会偷偷把麦克风降噪也关掉。
+  ap.micNrEnabled   = -1;
   ap.micNrPreset    = -1;
   ap.micMetersEnabled = -1;
   ap.autoGainAdjust = -1;
-  g_pipe.Request(epospipe::Client::BuildApoFull(ap));
-  // 3D 声场（rt=10）与侧音（rt=6）走独立请求，不在 apoParams 里
-  g_pipe.Request(epospipe::Client::BuildSurround3D(g_app.sound.surround3D));
-  g_pipe.Request(epospipe::Client::BuildSideTone((int)(g_app.sound.sideToneLevel + 0.5)));
+  g_pipe.Request(epospipe::Client::BuildApoFull(ap, g_eposLinkType.c_str()));
+  // 3D 声场（rt=10）与侧音（rt=6）走独立请求，不在 apoParams 里。
+  // ★ 这两个功能只存在于 2.4G/BT 链路：纯 USB 有线模式下发它们会被服务端拒绝
+  //   （实测 ProcessUIRequest exception），所以有线时直接跳过。
+  if (g_eposLinkType != "USB") {
+    g_pipe.Request(epospipe::Client::BuildSurround3D(g_app.sound.surround3D));
+    g_pipe.Request(epospipe::Client::BuildSideTone((int)(g_app.sound.sideToneLevel + 0.5)));
+  }
   g_panel.dirty = false;
   g_soundDirtyAt = GetTickCount();   // 交给定时器防抖落盘
 }
@@ -3074,8 +3213,10 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
 
   case eui2::CID_PRESET_BASE: {
     if (h.index < 0 || h.index >= (int)g_app.presets.size()) break;
-    g_app.presets[h.index].ApplyTo(g_app.sound);
+    eposfx::ApplyPresetTo(g_app.presets[h.index], g_app.sound);
     g_app.currentPreset = h.index;
+    // 自定义预设会带麦克风侧；麦克风 EQ chip 的高亮跟着曲线走，别停在旧值
+    g_app.micPresetIdx = eui2::MatchMicPreset(g_app.sound.micEq);
     g_panel.sound = g_app.sound;     // 同步旧面板状态
     ApplySoundToDevice2();
     Log(L"sound: preset applied -> %ls", g_app.presets[h.index].key.c_str());
@@ -3097,7 +3238,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       g_app.sound.surround3D = (h.index == 1);
       break;
     case eui2::SEG_VOICE:
-      g_app.sound.voiceEnhance = (h.index > 0);
+      g_app.sound.voiceEnhance = (h.index == 1);
       break;
     case eui2::SEG_DIRECT:
       g_app.sound.directSound = (h.index == 1);
@@ -3324,10 +3465,11 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       break;
 
     case eui2::ACT_SET_TOGGLE: {
-      bool* fields[9] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
-                          &g_app.setAutoRestore, &g_app.setBattAlert, &g_app.setAppPreset,
-                          &g_app.setHotkeys, &g_app.setVolOsd, &g_app.setAlwaysOnTop };
-      if (h.index >= 0 && h.index < 9) {
+      bool* fields[10] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
+                           &g_app.setAutoRestore, &g_app.setBattAlert, &g_app.setAppPreset,
+                           &g_app.setHotkeys, &g_app.setVolOsd, &g_app.setAlwaysOnTop,
+                           &g_app.setRecAuto };
+      if (h.index >= 0 && h.index < 10) {
         bool nv = !*fields[h.index];
         *fields[h.index] = nv;
         switch (h.index) {
@@ -3361,6 +3503,10 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
           case 8:   // 窗口置顶
             ApplyTopMost(nv);
             Log(L"settings: always on top -> %d", (int)nv);
+            break;
+          case 9:   // 录音设备自动切换
+            g_recAutoSwitch = nv;
+            Log(L"settings: auto-switch microphone -> %d", (int)nv);
             break;
           default: break;
         }
@@ -3421,7 +3567,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       if (h.action == eui2::ACT_MIC_HPF)    ap.micHpfEnabled   = h.index;
       if (h.action == eui2::ACT_MIC_FRC)    ap.micFrcEnabled   = h.index;
       if (h.action == eui2::ACT_MIC_METERS) ap.micMetersEnabled = h.index;
-      g_pipe.Request(epospipe::Client::BuildApoFull(ap));
+      g_pipe.Request(epospipe::Client::BuildApoFull(ap, g_eposLinkType.c_str()));
       // 耳机不回读这几项，用本地记录值显示（否则界面会"点了开又跳回关"）
       {
         int slot = -1;
@@ -3462,6 +3608,40 @@ static void SyncSoundFromDevice() {
 // ★ 注意：请求 rt=1 在服务侧要 4~6 秒才响应，**绝不能在 UI 线程同步等**，
 //   否则窗口每 2 秒卡 4~6 秒（表现为"界面很卡/数据经常是空的"）。
 //   这里只读后台线程已经拿到的缓存（g_pipe.Devices()），不做任何阻塞请求。
+// 选"当前在用的耳机条目"。
+// 实测（2026-12-23，dongle 插着 + 耳机又插了 USB 线）：服务会返回**两条**耳机记录，
+// 同 VID/PID/序列号，只有显示名 / 连接方式 / 电量不同：
+//   1) "EPOS H3PRO"         DeviceType=BT  HSConnection=USB-BT  电量 60   ← dongle 链路
+//   2) "EPOS H3PRO (WIRED)" DeviceType=USB HSConnection=USB     电量 40   ← USB 线直连
+// 以前固定取第一条，插了线也还是显示 dongle 那条（电量/连接方式都不对）。
+// 依据 Windows 当前默认播放端点判断：名字带 "Dongle" → dongle 那条；否则有线那条。
+static int PickHeadsetIdx(const std::vector<eposdev::DeviceInfo>& devs) {
+  std::vector<int> hs;
+  for (size_t i = 0; i < devs.size(); i++)
+    if (devs[i].IsHeadset()) hs.push_back((int)i);
+  if (hs.empty()) return devs.empty() ? -1 : 0;
+  if (hs.size() == 1) return hs[0];
+
+  bool wantDongle = false, known = false;
+  std::wstring curId = g_audio.DefaultId(eConsole);
+  if (!curId.empty()) {
+    for (auto& e : g_eps) {
+      if (e.id != curId) continue;
+      if (e.name.find(L"EPOS") != std::wstring::npos) {
+        wantDongle = (e.name.find(L"Dongle") != std::wstring::npos);
+        known = true;
+      }
+      break;
+    }
+  }
+  if (!known) return hs[0];
+  for (int i : hs) {
+    bool dongle = (devs[i].hsConnection == L"Dongle" || devs[i].hsConnection == L"USB-BT");
+    if (dongle == wantDongle) return i;
+  }
+  return hs[0];
+}
+
 static void PollDeviceList() {
   if (!g_pipe.Ready()) return;
   DWORD now = GetTickCount();
@@ -3508,28 +3688,49 @@ static void PollDeviceList() {
   g_app.eposOnline = false;
   for (auto& d : devs) if (d.IsHeadset()) { g_app.eposOnline = true; break; }
   // 设备列表变化时留一条日志（排查"耳机连上 UI 没反应"这类问题全靠它）
-  if (changed)
+  if (changed) {
     Log(L"devices: list -> %d dev(s), headset=%d", (int)devs.size(), g_app.eposOnline ? 1 : 0);
+    for (auto& dl : devs)
+      Log(L"  dev: disp=[%ls] type=%d/%ls conn=[%ls] batt=%d micNr=%d micEqEn=%d spk0=%.2f mic0=%.2f gate=%.3f",
+          dl.deviceDisplayName.c_str(), dl.deviceType, dl.deviceTypeStr.c_str(), dl.hsConnection.c_str(),
+          dl.battery, dl.micNrEnabled, dl.micEqEnabled ? 1 : 0,
+          dl.speakerEq[0], dl.micEq[0], dl.noiseGateLevel);
+  }
+
+  // 选"当前在用的耳机条目"（见 PickHeadsetIdx 说明）
+  int wantIdx = PickHeadsetIdx(devs);
+  static std::wstring s_activeKey;      // 活动条目的身份键（显示名 + DeviceType）
+  bool linkChanged = false;
+  if (wantIdx >= 0) {
+    const auto& ad = devs[wantIdx];
+    // ★ 下标不可靠：dongle 拔掉后列表从 [dongle, wired] 变成 [wired]，
+    //   选中项的下标可能仍是 0，但已经是另一条记录了。用身份键判断链路切换。
+    std::wstring key = ad.deviceDisplayName + L"|" + ad.deviceTypeStr;
+    bool devChanged = (g_app.selectedDevice != wantIdx);
+    linkChanged = (key != s_activeKey);
+    s_activeKey = key;
+    g_app.selectedDevice = wantIdx;
+    // 活动链路的 DeviceType（"BT" / "USB"），下发 rt=13 时要用
+    g_eposLinkType = (ad.deviceTypeStr == L"USB") ? "USB" : "BT";
+    // ★ 只有本地没存过音效（首次使用）才拿设备回读值填充。
+    //   本地存过就以本地为准：设备列表里电量一变 changed 就会 true，
+    //   `devChanged || changed` 的旧写法会借机把本地调好的曲线覆盖掉。
+    if ((devChanged || linkChanged) && !g_haveLocalSound) SyncSoundFromDevice();
+  } else {
+    g_app.selectedDevice = -1;
+  }
 
   // 启动时恢复：把本地保存的 EQ/效果推回设备（设备不回读，只能我们来推）
   if (g_soundRestorePending && g_pipe.Ready()) {
     g_soundRestorePending = false;
     ApplySoundToDevice2();
-    Log(L"sound: local state pushed to device (restore)");
-  }
-  // 优先选耳机条目（deviceType=3）；没有耳机则选第一个
-  int wantIdx = -1;
-  for (size_t i = 0; i < devs.size(); i++) {
-    if (devs[i].IsHeadset()) { wantIdx = (int)i; break; }
-  }
-  if (wantIdx < 0 && !devs.empty()) wantIdx = 0;
-
-  if (wantIdx >= 0) {
-    bool devChanged = (g_app.selectedDevice != wantIdx);
-    g_app.selectedDevice = wantIdx;
-    if (devChanged || changed) SyncSoundFromDevice();
-  } else {
-    g_app.selectedDevice = -1;
+    Log(L"sound: local state pushed to device (restore, link=%hs)", g_eposLinkType.c_str());
+  } else if (linkChanged && g_haveLocalSound && wantIdx >= 0) {
+    // ★ 活动链路切换（dongle ↔ USB 有线）：服务端给两条记录各存一份参数，
+    //   本地值必须重新推到新的那条记录，否则有线会停在旧的出厂存档上。
+    ApplySoundToDevice2();
+    Log(L"sound: link switched -> re-pushed local state (link=%hs, dev=%ls)",
+        g_eposLinkType.c_str(), devs[wantIdx].deviceDisplayName.c_str());
   }
   g_app.serviceOk = true;
 }
