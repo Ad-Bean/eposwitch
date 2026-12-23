@@ -17,7 +17,19 @@ executable, no installer, no driver, no runtime dependencies.
   respond to the mouse wheel, 5% per notch, delta-scaled for high-resolution wheels.
 - **EQ & effects** — 9-band speaker/mic EQ, reverb, noise gate, sidetone, 3D surround,
   voice enhance; factory + custom presets, applied through the same APO channel the
-  official app uses.
+  official app uses. Factory presets only touch the speaker side, so a hand-tuned mic
+  curve is never flattened; custom presets (bundled: *Esport Custom*, boosts 2k/4k and
+  cuts lows, with a matching mic curve for normal voice use) apply both sides.
+- **Link-aware** — tells *2.4 GHz dongle*, *USB wired* and *Bluetooth* apart (via the
+  device's `HSConnection`) in the sidebar, overview and device list, and picks the
+  active headset from the Windows default output. Works in pure wired mode with the
+  dongle unplugged: the pipe `DeviceType` follows the active link, 3D/sidetone are
+  skipped on USB (the service rejects them), and local EQ/effects are re-pushed when
+  the link changes (dongle ↔ cable).
+- **Recording device auto-switch** — when enabled, follows Bluetooth mic → EPOS mic →
+  motherboard mic on connect/disconnect. NVIDIA Broadcast keeps the physical device it
+  latched onto (it ignores the Windows default); its actual input is read from its own
+  log and shown next to the virtual device, with a "disconnected" hint if it vanishes.
 - **Per-app EQ presets** — rules like `cs2.exe = ESPORT` automatically switch presets
   when a game comes to the foreground (editable in-app, stored in `profiles.txt`).
 - **Live ANC state** — reads the headset's ANC on/off through the dongle's vendor HID
