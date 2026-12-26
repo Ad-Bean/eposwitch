@@ -57,7 +57,8 @@ enum {
     ACT_SET_OPENCFG, // 打开配置文件所在目录
     ACT_MIC_TEST,    // 麦克风输入测试 开/停
     ACT_HK_EDIT,     // 全局快捷键：录制新组合键（index = 第几项）
-    ACT_HK_CLEAR     // 全局快捷键：清除该项（index = 第几项）
+    ACT_HK_CLEAR,    // 全局快捷键：清除该项（index = 第几项）
+    ACT_EQ_TEST      // 通用输出模式：回环实测 EQ 是否生效
 };
 
 // 音量滑块 ID（命中测试返回，拖动由 WM_MOUSEMOVE 处理）
@@ -121,6 +122,21 @@ struct AppState {
     bool setVolOsd       = false; // 音量 OSD 浮层（Windows 自带，默认关）
     bool setAlwaysOnTop  = false; // 窗口置顶（压住其他窗口，默认关）
     bool setRecAuto      = false; // 录音设备自动切换（EPOS 在线用耳机麦）
+    bool setApoEq        = false; // 通用输出 EQ：经 Equalizer APO 作用于非 EPOS 输出
+
+    // Equalizer APO 引导 / 安装浮层（应用内模态卡片，不再用系统 MessageBox）
+    bool         apoOpen = false;
+    int          apoMode = 0;      // 见 ApoMode
+    std::wstring apoMsg;           // 失败原因 / 安装包路径等
+    float        apoProgress = -1.0f; // 0..1（<0 = 不确定，做流动动画）
+    DWORD        apoDlStartTick = 0;  // 下载开始时刻（流动动画用）
+
+    // 通用输出 EQ 自检（回环实测）结果
+    int   eqTestVerdict = 0;     // 0 未测 / 1 已生效 / 2 未生效 / 3 无信号或失败 / 4 曲线太平直
+    float eqTestExp[9]  = {};    // 设置曲线（相对 1 kHz 的 dB）
+    float eqTestMeas[9] = {};    // 回环实测（相对 1 kHz 的 dB）
+    float eqTestDevMax  = 0.0f;  // 最大偏差绝对值（dB）
+    std::wstring eqTestMsg;      // 补充说明（失败原因 / 提示）
 
     // 全局快捷键的显示副本（main.cpp 每次定时器刷新）
     struct HkView { std::wstring text; bool ok = true; };
@@ -197,7 +213,10 @@ struct Metrics {
     int btnH = 34;            // 按钮高
 };
 
-inline Metrics M() { static Metrics m; return m; }
+inline Metrics& MetricsRef() { static Metrics m; return m; }
+inline Metrics M() { return MetricsRef(); }
+// 启动时把真实 DPI 注入（以前 M().dpi 永远是 96，非 100% 缩放下布局与窗口尺寸不一致）
+inline void SetDpi(int dpi) { if (dpi > 0) MetricsRef().dpi = dpi; }
 
 // ---------------- 控件 ID ----------------
 enum {
@@ -223,7 +242,34 @@ enum {
     CID_DEVVOL = 850,          // 850.. 设备页单端点音量条（index = 可见行序号）
     CID_MIXVOL = 860,          // 860.. 混音器单应用音量条（index = 行序号）
     CID_PRESET_DEL = 880,      // 自定义预设卡片右上角 ×（index = 预设序号）
-    CID_APP_PICK = 870         // 870.. 应用规则预设下拉项
+    CID_APP_PICK = 870,        // 870.. 应用规则预设下拉项
+    CID_APO_BTN = 900,         // Equalizer APO 浮层按钮（index = ApoBtn）
+    CID_APO_CARD = 901         // Equalizer APO 浮层卡片背景（吞点击）
+};
+
+// Equalizer APO 引导浮层：模式与按钮动作
+enum {
+    APO_MODE_INSTALL = 0,      // 未安装：介绍 + 下载并安装 / 打开下载页 / 取消
+    APO_MODE_DOWNLOADING,      // 下载中：进度条 + 隐藏
+    APO_MODE_LAUNCHED,         // 已启动安装程序：步骤说明 + 知道了
+    APO_MODE_DLFAIL,           // 下载失败：重试 / 打开下载页 / 关闭
+    APO_MODE_RUNFAIL,          // 安装包已下载但启动失败：打开所在文件夹 / 知道了
+    APO_MODE_WRITEFAIL,        // 已安装但 config 不可写：打开配置目录 / 知道了
+    APO_MODE_EQTEST_CONFIRM,   // 自检前提示：检测到其他应用在放音，先暂停
+    APO_MODE_EQTEST_RUN,       // 自检进行中：播放测试音 + 回环采集
+    APO_MODE_EQTEST_RESULT     // 自检结果：实测曲线 vs 设置曲线
+};
+enum {
+    APO_B_INSTALL = 0,         // 下载并安装
+    APO_B_OPENPAGE,            // 打开官方下载页
+    APO_B_CANCEL,              // 取消 / 关闭
+    APO_B_HIDE,                // 隐藏浮层（下载继续）
+    APO_B_OK,                  // 知道了
+    APO_B_RETRY,               // 重试下载
+    APO_B_OPENFOLDER,          // 打开安装包所在文件夹
+    APO_B_OPENCFG,             // 打开 Equalizer APO 配置目录
+    APO_B_TEST_START,          // 开始自检
+    APO_B_TEST_AGAIN           // 重新自检
 };
 
 // 动作标识（CID_ACTION 用 action 字段区分）
@@ -249,7 +295,7 @@ struct NavDef { const wchar_t* zh; const wchar_t* en; int page; int icon; bool e
 inline const NavDef* Navs() {
     static const NavDef n[] = {
         { L"总览",     L"Overview",   PAGE_OVERVIEW,  1, false },  // ICON_HEADSET
-        { L"声音",     L"Sound",      PAGE_SOUND,     9, true  },  // ICON_EQ
+        { L"声音",     L"Sound",      PAGE_SOUND,     9, false },  // ICON_EQ（无线/通用输出都可调 EQ）
         { L"麦克风",   L"Microphone", PAGE_MIC,       3, true  },  // ICON_MIC
         { L"设备",     L"Devices",    PAGE_DEVICES,   2, false },  // ICON_SPEAKER
         { L"混音器",   L"Mixer",      PAGE_MIXER,     7, false },  // ICON_VOLUME
@@ -331,6 +377,7 @@ struct Layout {
     int volRowH = 0;
 
     // 声音页
+    int apoBannerY = 0, apoBannerH = 64;   // 通用输出（EPOS 离线）时的桥接状态条
     int presetCols = 3;
     int presetCardW = 0, presetCardH = 66;
     int presetGridY = 0;           // 预设网格顶部
@@ -362,7 +409,7 @@ struct Layout {
     int appPickY = 0, appPickH = 0, appPickItemH = 0;
 
     // 设置页
-    int setY = 0, setRowH = 54, setN = 10;
+    int setY = 0, setRowH = 54, setN = 11;
     int setLangTitleY = 0, setLangY = 0, setLangRowH = 38;
     int setHkTitleY = 0, setHkY = 0, setHkRowH = 38;
     int setInfoTitleY = 0, setInfoY = 0;
@@ -488,17 +535,29 @@ inline Layout ComputeLayout(const AppState& st) {
     // y 从内容区顶部开始
     int y = L.viewY + pad - L.scroll;
 
+    // ★ 通用输出模式（EPOS 耳机离线，只剩 Realtek/蓝牙等普通输出）：
+    //   声音页保留预设 + 扬声器 EQ，但通过 Equalizer APO 作用于当前输出；
+    //   EPOS 专属的"效果 / 数值"整段隐藏，顶部改为桥接状态条。
+    const bool genericSound = !st.eposOnline;
+    if (genericSound) {
+        L.apoBannerY = y;
+        L.apoBannerH = SC(64);
+        y += L.apoBannerH + SC(m.blockGap);
+    }
+
     L.presetGridY = y + L.titleH;                       // 标题之后
     y = L.presetGridY + L.presetGridRows * (L.presetCardH + SC(m.gutter)) + SC(m.blockGap);
 
     L.eqY = y + L.titleH;                               // EQ 标题之后
     y = L.eqY + SC(m.eqH) + SC(m.blockGap);
 
-    L.segY = y + L.titleH;                               // 效果标题之后
-    y = L.segY + 4 * L.segRowH + SC(m.blockGap);         // 4 个分段控件（每个带 hint）
+    if (!genericSound) {
+        L.segY = y + L.titleH;                               // 效果标题之后
+        y = L.segY + 4 * L.segRowH + SC(m.blockGap);         // 4 个分段控件（每个带 hint）
 
-    L.sldY = y + L.titleH;                               // 数值标题之后
-    y = L.sldY + 3 * L.sldRowH + SC(m.blockGap);
+        L.sldY = y + L.titleH;                               // 数值标题之后
+        y = L.sldY + 3 * L.sldRowH + SC(m.blockGap);
+    }
 
     L.btnY = y;
 
@@ -544,7 +603,7 @@ inline Layout ComputeLayout(const AppState& st) {
     // 绘制与命中都必须走这几个 y，别在页面里自己加偏移。
     L.setY = L.viewY + pad - L.scroll + L.titleH;
     L.setRowH = SC(54);
-    L.setN = 10;
+    L.setN = 11;
     L.setLangTitleY = L.setY + L.setN * L.setRowH + SC(m.blockGap);
     L.setLangRowH = SC(38);
     L.setLangY = L.setLangTitleY + L.titleH;
@@ -704,6 +763,59 @@ inline bool InRect(const RectF& r, POINT p) {
     return p.x >= r.X && p.x <= r.X + r.Width && p.y >= r.Y && p.y <= r.Y + r.Height;
 }
 
+// ---- Equalizer APO 浮层几何（绘制与命中测试共用同一套） ----
+inline RectF ApoModalCard(const AppState& st) {
+    const Metrics& m = M();
+    const int dd = m.dpi;
+    auto S = [dd](int v) { return (REAL)MulDiv(v, dd, 96); };
+    REAL w = S(st.apoMode == APO_MODE_EQTEST_RESULT ? 556 : 480);
+    int hh = 340;
+    switch (st.apoMode) {
+    case APO_MODE_INSTALL:        hh = 340; break;
+    case APO_MODE_DOWNLOADING:    hh = 264; break;
+    case APO_MODE_LAUNCHED:       hh = 340; break;
+    case APO_MODE_DLFAIL:         hh = 286; break;
+    case APO_MODE_RUNFAIL:        hh = 300; break;
+    case APO_MODE_WRITEFAIL:      hh = 292; break;
+    case APO_MODE_EQTEST_CONFIRM: hh = 270; break;
+    case APO_MODE_EQTEST_RUN:     hh = 250; break;
+    case APO_MODE_EQTEST_RESULT:  hh = 500; break;
+    }
+    REAL h = S(hh);
+    return RectF((S(m.w) - w) * 0.5f, (S(m.h) - h) * 0.5f, w, h);
+}
+
+inline int ApoBtnIds(const AppState& st, int ids[3]) {
+    switch (st.apoMode) {
+    case APO_MODE_INSTALL:     ids[0] = APO_B_INSTALL; ids[1] = APO_B_OPENPAGE; ids[2] = APO_B_CANCEL; return 3;
+    case APO_MODE_DOWNLOADING: ids[0] = APO_B_HIDE; return 1;
+    case APO_MODE_LAUNCHED:    ids[0] = APO_B_OK; return 1;
+    case APO_MODE_DLFAIL:      ids[0] = APO_B_RETRY; ids[1] = APO_B_OPENPAGE; ids[2] = APO_B_CANCEL; return 3;
+    case APO_MODE_RUNFAIL:     ids[0] = APO_B_OK; ids[1] = APO_B_OPENFOLDER; return 2;
+    case APO_MODE_WRITEFAIL:   ids[0] = APO_B_OK; ids[1] = APO_B_OPENCFG; return 2;
+    case APO_MODE_EQTEST_CONFIRM: ids[0] = APO_B_TEST_START; ids[1] = APO_B_CANCEL; return 2;
+    case APO_MODE_EQTEST_RUN:     ids[0] = APO_B_HIDE; return 1;
+    case APO_MODE_EQTEST_RESULT:  ids[0] = APO_B_TEST_AGAIN; ids[1] = APO_B_CANCEL; return 2;
+    default:                   ids[0] = APO_B_OK; return 1;
+    }
+}
+
+// 按钮从右往左排：ids[0]（主操作）在最右。返回数量，out[k] 与 ids[k] 对应。
+inline int ApoBtnRects(const AppState& st, RectF out[3], int ids[3]) {
+    const Metrics& m = M();
+    const int dd = m.dpi;
+    auto S = [dd](int v) { return (REAL)MulDiv(v, dd, 96); };
+    RectF card = ApoModalCard(st);
+    int n = ApoBtnIds(st, ids);
+    REAL bw = S(136), bh = S(34), gap = S(8);
+    REAL y = card.Y + card.Height - S(22) - bh;
+    for (int k = 0; k < n; k++) {
+        REAL x = card.X + card.Width - S(24) - (REAL)(k + 1) * bw - (REAL)k * gap;
+        out[k] = RectF(x, y, bw, bh);
+    }
+    return n;
+}
+
 inline HitInfo HitTest(const AppState& st, POINT p) {
     HitInfo h;
     const Metrics& m = M();
@@ -712,6 +824,21 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
     int navW = SC(m.navW);
 
     Layout L = ComputeLayout(st);
+
+    // Equalizer APO 模态浮层：只命中它的按钮；卡片外也全部吞掉（模态）
+    if (st.apoOpen) {
+        RectF br[3]; int ids[3];
+        int n = ApoBtnRects(st, br, ids);
+        for (int k = 0; k < n; k++) {
+            if (InRect(br[k], p)) {
+                h.id = CID_APO_BTN;
+                h.index = ids[k];
+                h.action = 1;
+                return h;
+            }
+        }
+        return h;   // CID_NONE：不显示手型、不触发背后控件
+    }
 
     // 左侧导航
     if (p.x < navW) {
@@ -792,8 +919,9 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
         return h;
     }
     case PAGE_SOUND: {
-        // ---- 分段控件 ----
-        {
+        const bool genericSound = !st.eposOnline;
+        // ---- 分段控件（EPOS 离线时不存在）----
+        if (!genericSound) {
             int kinds[4] = { SEG_SURROUND, SEG_VOICE, SEG_DIRECT, SEG_NR };
             for (int k = 0; k < 4; k++) {
                 int ry = L.segY + k * L.segRowH;
@@ -816,14 +944,26 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
                 }
             }
         }
-        // ---- 滑块 ----
-        for (int k = 0; k < 3; k++) {
-            int ry = L.sldY + k * L.sldRowH;
-            RectF tr((REAL)L.trackX, (REAL)(ry + SC2(3)), (REAL)L.trackW, (REAL)SC2(22));
-            if (InRect(tr, p)) { h.id = CID_SLIDER_BASE + k; h.index = k; return h; }
+        // ---- 滑块（EPOS 离线时不存在）----
+        if (!genericSound) {
+            for (int k = 0; k < 3; k++) {
+                int ry = L.sldY + k * L.sldRowH;
+                RectF tr((REAL)L.trackX, (REAL)(ry + SC2(3)), (REAL)L.trackW, (REAL)SC2(22));
+                if (InRect(tr, p)) { h.id = CID_SLIDER_BASE + k; h.index = k; return h; }
+            }
         }
         // ---- 底部按钮 ----
-        {
+        if (genericSound) {
+            // 通用模式三个等宽按钮：保存为预设 / 清除均衡 / 验证 EQ 是否生效
+            int gap = SC2(10);
+            int bw3 = (L.contentW - 2 * gap) / 3;
+            int acts[3] = { ACT_SAVE, ACT_CLEAR_EQ, ACT_EQ_TEST };
+            for (int k = 0; k < 3; k++) {
+                RectF bk((REAL)(L.contentX + k * (bw3 + gap)), (REAL)L.btnY,
+                         (REAL)bw3, (REAL)SC2(m.btnH));
+                if (InRect(bk, p)) { h.id = CID_ACTION; h.action = acts[k]; return h; }
+            }
+        } else {
             int halfW = (L.contentW - SC2(10)) / 2;
             RectF b1((REAL)L.contentX, (REAL)L.btnY, (REAL)halfW, (REAL)SC2(m.btnH));
             RectF b2((REAL)(L.contentX + halfW + SC2(10)), (REAL)L.btnY, (REAL)halfW, (REAL)SC2(m.btnH));

@@ -37,6 +37,17 @@ executable, no installer, no driver, no runtime dependencies.
   format the notice says Windows cannot change it and suggests EQ / a separate mic,
   instead of pointing to a setting that does not exist. Configurable 16 kHz devices still
   get the "switch to 48 kHz in Windows" hint.
+- **Generic output EQ (Equalizer APO)** — for outputs that are not the EPOS headset
+  (wired IEMs on the motherboard jack, speakers): the same 9-band speaker EQ is bridged
+  into Equalizer APO through a managed `Include: eposwitch_eq.txt`, scoped with
+  `Device:` to the current default output. The install flow is built in — it downloads
+  the official APO installer and launches it elevated; no restart of Windows was needed
+  on the test machine. A loopback self-test plays nine test tones through the default
+  output and measures the captured curve to tell you whether the EQ is actually in
+  effect (and reports max deviation in dB). Off by default; turning it off clears the
+  include file. It only loads a single 9-band GraphicEQ per stream — a few biquads, no
+  convolution, negligible CPU. The selected preset is now saved and restored across
+  restarts.
 - **Per-app EQ presets** — rules like `cs2.exe = ESPORT` automatically switch presets
   when a game comes to the foreground (editable in-app, stored in `profiles.txt`).
 - **Live ANC state** — reads the headset's ANC on/off through the dongle's vendor HID
@@ -52,6 +63,11 @@ executable, no installer, no driver, no runtime dependencies.
   the Windows Settings page; works for classic-BT headsets that don't expose GATT).
   Endpoints with no battery concept (motherboard DAC, wired headsets) draw a full
   ring rather than an empty one.
+- **State persistence** — every toggle, hotkey, ANC state, current EQ and the highlighted
+  preset are written atomically to `settings.ini` and restored on the next start.
+- **Taskbar & Alt+Tab friendly** — the window has a normal taskbar button and Alt+Tab
+  entry; clicking the tray icon brings it to the foreground from any app (and hides it
+  only when it is already in front); Alt+F4 follows the close-to-tray setting.
 - **Extras** — low-battery notifications, auto-switch on headset connect, restore on
   reconnect, autostart, tray mode, optional always-on-top (off by default), optional
   volume overlay, Chinese/English UI, crash logging.
@@ -63,10 +79,13 @@ MinGW-w64 (GCC 13+ tested with 15.2):
 ```bat
 windres app.rc -O coff -o app_res.o
 g++ -std=c++17 -O2 -municode -mwindows -s -static -o eposwitch.exe main.cpp app_res.o ^
-    -lgdiplus -lole32 -luuid -loleaut32 -lshlwapi -lwinmm -lversion -lcomdlg32 -lsetupapi -lhid -lcfgmgr32
+    -lwinhttp -lgdiplus -lole32 -luuid -loleaut32 -lshlwapi -lwinmm -lversion -lcomdlg32 ^
+    -lsetupapi -lhid -lcfgmgr32
 ```
 
-The result is a single ~1.4 MB `eposwitch.exe` with no external dependencies.
+The result is a single ~1.7 MB `eposwitch.exe` with no external dependencies.
+Equalizer APO is an optional system component used only by the generic output EQ
+feature; it is installed from the app's settings page and can be uninstalled on its own.
 
 ## Usage
 
@@ -113,6 +132,10 @@ The result is a single ~1.4 MB `eposwitch.exe` with no external dependencies.
 
 ## Known limitations
 
+- The EQ self-test measures the signal on the Windows output path (loopback), so it
+  only works for outputs bridged through Equalizer APO. When the EPOS headset is the
+  output, EQ runs inside the headset/DAC and cannot be measured from the PC.
+- UI scaling is tested at 100% DPI only; other display scale factors are untested.
 - ANC can be **read** but not set (the headset key is the only control; the value does
   not travel through the pipe protocol).
 - Auto sleep / voice-prompt language / smart button are not supported on H3PRO

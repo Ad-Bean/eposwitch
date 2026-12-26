@@ -20,9 +20,13 @@
 #include <cstdio>
 #include <cwchar>
 #include <cstdarg>
+#include <cmath>
+#include <array>
+#include <atomic>
 #include "epospipe.h"
 #include "eposfx.h"
 #include "epospanel.h"
+#include "apoeq.h"
 #include "eui.h"
 
 // ---------------- IPolicyConfig (undocumented) ----------------
@@ -755,6 +759,7 @@ public:
   LONG ref = 1;
   HANDLE evt = nullptr;
   NotifyClient(HANDLE e) : evt(e) {}
+  virtual ~NotifyClient() = default;
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
@@ -1093,6 +1098,10 @@ static NotifyClient* g_notify = nullptr;
 static HANDLE g_evt = nullptr;
 static Strategy g_strategy;
 static bool g_autoSwitch = true;
+// 手动选输出设备 = 固定（pin）该设备：自动切换在它仍存在且仍是默认输出时让步，
+// 设备消失或默认被外部改走即自动失效。不再偷偷把「自动切换」开关关掉。
+static std::wstring g_pinOutputId;
+static std::wstring g_apoLastSig;   // 上次写入 Equalizer APO 的签名（设备名+EQ）
 static bool g_battAlertOn = true;    // 低电量提醒（设置页可关）
 static bool g_restoreOn = true;      // 耳机重连后切回输出
 static bool g_appPresetOn = true;    // 按前台应用自动切预设
@@ -1109,6 +1118,7 @@ namespace epospipe {
 void PipeNewTypeLog(int mt) { Log(L"pipe: new messageType=%d", mt); }
 }
 
+static std::mutex g_logMu;
 static void Log(const wchar_t* fmt, ...) {
   wchar_t buf[1024];
   va_list ap; va_start(ap, fmt);
@@ -1120,6 +1130,14 @@ static void Log(const wchar_t* fmt, ...) {
   if (slash) wcscpy(slash + 1, L"eposwitch.log");
   // ★ 加时间戳：排查"什么时候翻转的/什么时候刷新的"全靠它
   SYSTEMTIME st; GetLocalTime(&st);
+  std::lock_guard<std::mutex> lk(g_logMu);   // 多线程（管道/ANC/电平）共用，串行写
+  // 轮转：超过 8MB 改名为 eposwitch.log.1（只保留一份历史），防止无限膨胀
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (::GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
+      (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) > (8ULL << 20)) {
+    std::wstring oldp = std::wstring(path) + L".1";
+    ::MoveFileExW(path, oldp.c_str(), MOVEFILE_REPLACE_EXISTING);
+  }
   FILE* f = _wfopen(path, L"a, ccs=UTF-8");
   if (f) {
     fwprintf(f, L"%02d:%02d:%02d.%03d %ls\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
@@ -1258,6 +1276,34 @@ static std::wstring SettingsPath() {
     return path;
 }
 
+// ---------------- 原子写文件（配置不再直接覆盖，避免崩溃/断电写坏） ----------------
+static std::string Utf8FromWide(const std::wstring& w) {
+  if (w.empty()) return std::string();
+  int n = ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+  std::string s((size_t)(n > 0 ? n : 0), '\0');
+  if (n > 0)
+    ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+  return s;
+}
+
+static bool WriteTextAtomic(const std::wstring& path, const std::string& data) {
+  std::wstring tmp = path + L".tmp";
+  HANDLE h = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD wr = 0;
+  BOOL ok = ::WriteFile(h, data.data(), (DWORD)data.size(), &wr, nullptr) &&
+            wr == (DWORD)data.size();
+  if (ok) ::FlushFileBuffers(h);
+  ::CloseHandle(h);
+  if (!ok || !::MoveFileExW(tmp.c_str(), path.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    ::DeleteFileW(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
 // ---------------- 设置持久化 ----------------
 // settings.ini 是 key=value 纯文本，所有设置项都在这里。
 // 语言之前单独存过，现在统一成一张表，避免"改了一项丢另一项"。
@@ -1294,6 +1340,12 @@ struct AppSettings {
   bool   alwaysOnTop = false;
   // 录音设备自动切换：默认关（会影响所有应用，必须由用户显式开启）
   bool   recAuto     = false;
+  // 通用输出 EQ：经 Equalizer APO 作用于非 EPOS 输出（默认关，需已安装）
+  bool   apoEq       = false;
+  // 当前高亮的预设（稳定 ID：内置=MUSIC/MOVIE/...，自定义="CUSTOM:"+名称，UTF-8）。
+  // 不能只在启动时按曲线反推：启动加载设置时预设列表还没读进来（永远 -1），
+  // 而且自定义预设与内置预设曲线相同时会认错。
+  std::string presetSel;
 };
 
 static const wchar_t* kRunKey =
@@ -1381,6 +1433,8 @@ static AppSettings LoadSettings() {
       else if (key == "vol_osd")       a.volOsd      = on;
       else if (key == "always_on_top") a.alwaysOnTop = on;
       else if (key == "rec_auto")      a.recAuto     = on;
+      else if (key == "apo_eq")        a.apoEq       = on;
+      else if (key == "preset_sel")    a.presetSel   = val;
     }
     fclose(f);
   }
@@ -1392,39 +1446,73 @@ static AppSettings LoadSettings() {
 }
 
 static void SaveSettings(const AppSettings& a) {
-  FILE* f = _wfopen(SettingsPath().c_str(), L"w");
-  if (!f) return;
-  fprintf(f, "; EPOS Control settings\n");
-  fprintf(f, "language=%s\n",      a.english     ? "en" : "zh");
-  fprintf(f, "autostart=%d\n",     a.autostart ? 1 : 0);
-  fprintf(f, "close_to_tray=%d\n", a.closeToTray ? 1 : 0);
-  fprintf(f, "auto_switch=%d\n",   a.autoSwitch ? 1 : 0);
-  fprintf(f, "auto_restore=%d\n",  a.autoRestore ? 1 : 0);
-  fprintf(f, "batt_alert=%d\n",    a.battAlert ? 1 : 0);
-  fprintf(f, "app_preset=%d\n",    a.appPreset ? 1 : 0);
-  fprintf(f, "hotkeys=%d\n",       a.hotkeys ? 1 : 0);
-  fprintf(f, "hotkey_out=%s\n",    a.hkOut.c_str());
-  fprintf(f, "hotkey_mute=%s\n",   a.hkMute.c_str());
-  fprintf(f, "hotkey_eq=%s\n",     a.hkEq.c_str());
-  // 音效状态（设备不回读，必须自己记）
-  fprintf(f, "sound_saved=%d\n",   a.soundSaved ? 1 : 0);
-  fprintf(f, "speaker_eq=");
-  for (int i = 0; i < 9; i++) fprintf(f, "%s%.2f", i ? "," : "", a.spkEq[i]);
-  fprintf(f, "\nmic_eq=");
-  for (int i = 0; i < 9; i++) fprintf(f, "%s%.2f", i ? "," : "", a.micEq[i]);
-  fprintf(f, "\nreverb=%.3f\nnoise_gate=%.3f\nside_tone=%.1f\n", a.reverb, a.noiseGate, a.sideTone);
-  fprintf(f, "direct_sound=%d\nvoice_enhance=%d\nsurround3d=%d\n",
-          a.directSound ? 1 : 0, a.voiceEnhance ? 1 : 0, a.surround3D);
-  fprintf(f, "anc_state=%d\n", a.ancState);
-  fprintf(f, "vol_osd=%d\n",   a.volOsd ? 1 : 0);
-  fprintf(f, "always_on_top=%d\n", a.alwaysOnTop ? 1 : 0);
-  fprintf(f, "rec_auto=%d\n",      a.recAuto ? 1 : 0);
-  fclose(f);
+  std::string out;
+  char b[512];
+  auto add = [&](const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    out += b;
+  };
+  add("; EPOS Control settings\n");
+  add("language=%s\n",      a.english     ? "en" : "zh");
+  add("autostart=%d\n",     a.autostart ? 1 : 0);
+  add("close_to_tray=%d\n", a.closeToTray ? 1 : 0);
+  add("auto_switch=%d\n",   a.autoSwitch ? 1 : 0);
+  add("auto_restore=%d\n",  a.autoRestore ? 1 : 0);
+  add("batt_alert=%d\n",    a.battAlert ? 1 : 0);
+  add("app_preset=%d\n",    a.appPreset ? 1 : 0);
+  add("hotkeys=%d\n",       a.hotkeys ? 1 : 0);
+  add("hotkey_out=%s\n",    a.hkOut.c_str());
+  add("hotkey_mute=%s\n",   a.hkMute.c_str());
+  add("hotkey_eq=%s\n",     a.hkEq.c_str());
+  add("sound_saved=%d\n",   a.soundSaved ? 1 : 0);
+  add("speaker_eq=");
+  for (int i = 0; i < 9; i++) add("%s%.2f", i ? "," : "", a.spkEq[i]);
+  add("\nmic_eq=");
+  for (int i = 0; i < 9; i++) add("%s%.2f", i ? "," : "", a.micEq[i]);
+  add("\nreverb=%.3f\nnoise_gate=%.3f\nside_tone=%.1f\n", a.reverb, a.noiseGate, a.sideTone);
+  add("direct_sound=%d\nvoice_enhance=%d\nsurround3d=%d\n",
+      a.directSound ? 1 : 0, a.voiceEnhance ? 1 : 0, a.surround3D);
+  add("anc_state=%d\n", a.ancState);
+  add("vol_osd=%d\n",   a.volOsd ? 1 : 0);
+  add("always_on_top=%d\n", a.alwaysOnTop ? 1 : 0);
+  add("rec_auto=%d\n",  a.recAuto ? 1 : 0);
+  add("apo_eq=%d\n",    a.apoEq ? 1 : 0);
+  add("preset_sel=%s\n", a.presetSel.c_str());
+  if (!WriteTextAtomic(SettingsPath(), out)) Log(L"settings: save failed");
+}
+
+// 预设高亮的稳定标识：内置用 key（MUSIC/MOVIE/ESPORT/FLAT），自定义用 "CUSTOM:"+中文名
+static std::string PresetSelId(const eposfx::Preset& p) {
+  if (p.builtin) return Utf8FromWide(p.key);
+  return "CUSTOM:" + Utf8FromWide(p.zh);
+}
+
+static int FindPresetById(const std::string& id) {
+  if (id.empty()) return -1;
+  for (size_t i = 0; i < g_app.presets.size(); i++)
+    if (PresetSelId(g_app.presets[i]) == id) return (int)i;
+  return -1;
+}
+
+// 重新读预设文件（新增/删除/外部编辑后）。重读前记下当前高亮 ID，重读后按 ID 还原，
+// 避免列表顺序变化导致高亮错位或丢失。
+static void ReloadPresets() {
+  std::string sel;
+  if (g_app.currentPreset >= 0 && g_app.currentPreset < (int)g_app.presets.size())
+    sel = PresetSelId(g_app.presets[g_app.currentPreset]);
+  g_app.presets = eposfx::AllPresets();
+  g_app.currentPreset = FindPresetById(sel);
+  g_panel.presets = g_app.presets;
+  g_panel.currentPreset = g_app.currentPreset;
 }
 
 // 从当前全局状态整理出一份设置（保存时用）
 static AppSettings CurrentSettings() {
   AppSettings a;
+  if (g_app.currentPreset >= 0 && g_app.currentPreset < (int)g_app.presets.size())
+    a.presetSel = PresetSelId(g_app.presets[g_app.currentPreset]);
   a.english     = g_app.english;
   a.autostart   = g_app.setAutostart;
   a.closeToTray = g_app.setCloseToTray;
@@ -1436,8 +1524,10 @@ static AppSettings CurrentSettings() {
   a.hkOut  = NarrowAscii(HkFormat(g_hkSlots[0].mods, g_hkSlots[0].vk));
   a.hkMute = NarrowAscii(HkFormat(g_hkSlots[1].mods, g_hkSlots[1].vk));
   a.hkEq   = NarrowAscii(HkFormat(g_hkSlots[2].mods, g_hkSlots[2].vk));
-  // 音效状态
-  a.soundSaved = true;
+  // 音效状态：只有"确实有过本地音效状态"（加载过或成功下发过）才标记 sound_saved。
+  // ★ 以前无条件 = true：新装用户只改一个无关开关，也会把默认全零写进配置，
+  //   下次启动就按"本地优先"把全零 EQ/效果推给耳机，盖掉设备里的设置。
+  a.soundSaved = g_haveLocalSound;
   for (int i = 0; i < 9; i++) { a.spkEq[i] = g_app.sound.speakerEq[i]; a.micEq[i] = g_app.sound.micEq[i]; }
   a.reverb       = g_app.sound.reverb;
   a.noiseGate    = g_app.sound.noiseGate;
@@ -1449,6 +1539,7 @@ static AppSettings CurrentSettings() {
   a.volOsd       = g_app.setVolOsd;
   a.alwaysOnTop  = g_app.setAlwaysOnTop;
   a.recAuto      = g_app.setRecAuto;
+  a.apoEq        = g_app.setApoEq;
   return a;
 }
 
@@ -1472,6 +1563,7 @@ static void ApplySettings(const AppSettings& a) {
   g_app.setAlwaysOnTop = a.alwaysOnTop;
   g_app.setRecAuto     = a.recAuto;
   g_recAutoSwitch      = a.recAuto;
+  g_app.setApoEq       = a.apoEq;
   // ANC：dongle 无法主动查询，只能靠拨动时的事件上报；先把上次已知状态摆上去，
   // ancAt=1 作为"来自磁盘、不是本次运行同步的"哨兵（UI 据此改措辞）。
   if (a.ancState == 0 || a.ancState == 1) {
@@ -1501,20 +1593,32 @@ static void ApplySettings(const AppSettings& a) {
     g_app.sound.surround3D   = a.surround3D;
     g_app.sound.clamp();
     g_panel.sound = g_app.sound;
-    // ★ chip 高亮要按曲线反推，否则恢复后曲线对了、高亮还停在"默认"（用户实测报的 bug）
+    // ★ chip/预设卡片高亮恢复：
+    //   1) 优先按 settings.ini 里存的 preset_sel（明确选中过哪一个，重启后原样高亮）；
+    //   2) 旧配置没这一项时退回按曲线反推（仅 speakerEq 容差 0.15 dB）。
+    //   启动顺序必须是 ReloadPresets() 先于 ApplySettings()，否则列表为空永远 -1。
     g_app.micPresetIdx = eui2::MatchMicPreset(g_app.sound.micEq);
     {
-      int match = -1;
-      for (size_t i = 0; i < g_app.presets.size(); i++) {
-        bool same = true;
-        for (int b = 0; b < 9; b++)
-          if (fabs(g_app.presets[i].speakerEq[b] - g_app.sound.speakerEq[b]) > 0.15) { same = false; break; }
-        if (same) { match = (int)i; break; }
+      int match = FindPresetById(a.presetSel);
+      if (match < 0) {
+        for (size_t i = 0; i < g_app.presets.size(); i++) {
+          bool same = true;
+          for (int b = 0; b < 9; b++)
+            if (fabs(g_app.presets[i].speakerEq[b] - g_app.sound.speakerEq[b]) > 0.15) { same = false; break; }
+          if (same) { match = (int)i; break; }
+        }
       }
       g_app.currentPreset = match;
+      g_panel.currentPreset = match;
     }
     g_soundRestorePending = true;    // 设备就绪后推回一次
   }
+}
+
+// 选中预设后立即落盘（不等 1.2 秒防抖，保证"点完就关"也不丢高亮）
+static void SavePresetSelection() {
+  g_soundDirtyAt = 0;
+  SaveSettings(CurrentSettings());
 }
 
 static bool LoadEnglishPref() {
@@ -1549,6 +1653,8 @@ static void SetLanguage(bool english) {
 #define WM_TRAYICON (WM_APP + 1)
 // 启动后置初始化：等消息循环跑起来再做（保证窗口首帧可响应）
 #define WM_APP_BOOT (WM_APP + 2)
+#define WM_APP_APO_DL (WM_APP + 5)   // Equalizer APO 安装包下载线程完成
+#define WM_APP_EQTEST (WM_APP + 6)   // 通用输出 EQ 回环自检线程完成
 // （全局快捷键的 ID 与可改键逻辑定义在上面的"全局快捷键"块里）
 #define ID_TRAY 1001
 #define IDM_SHOW   2001
@@ -1584,6 +1690,30 @@ static void ApplyTopMost(bool on) {
   if (!g_hwnd) return;
   SetWindowPos(g_hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// 把主窗口显示出来并可靠地抢回前台（托盘单击 / 菜单「显示窗口」/ 任务栏还原）。
+// ★ 窗口用了 WS_EX_APPWINDOW，本来就在任务栏 + Alt+Tab 里；但托盘通知区点击、
+//   或者从别的应用切回来时，Windows 的前台锁可能拒绝 SetForegroundWindow，
+//   表现为"点了图标窗口在任务栏闪但不出来"。挂一下前台线程的输入队列再设前台。
+static void ActivateMainWindow() {
+  if (!g_hwnd) return;
+  g_winVisible = true;
+  if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
+  else ShowWindow(g_hwnd, SW_SHOW);
+  HWND fg = ::GetForegroundWindow();
+  DWORD fgTid = fg ? ::GetWindowThreadProcessId(fg, nullptr) : 0;
+  DWORD myTid = ::GetCurrentThreadId();
+  bool attached = false;
+  if (fgTid && fgTid != myTid)
+    attached = ::AttachThreadInput(myTid, fgTid, TRUE) != FALSE;
+  ::BringWindowToTop(g_hwnd);
+  ::SetWindowPos(g_hwnd, g_app.setAlwaysOnTop ? HWND_TOPMOST : HWND_TOP,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  ::SetForegroundWindow(g_hwnd);
+  ::SetFocus(g_hwnd);
+  if (attached) ::AttachThreadInput(myTid, fgTid, FALSE);
+  InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 // ---------------- 全局快捷键：注册 / 录制 ----------------
@@ -1725,6 +1855,7 @@ static void ApplySoundToDevice() {
       g_panel.sound.speakerEq[0], g_panel.sound.speakerEq[1],
       g_panel.sound.reverb, g_panel.sound.noiseGate);
   g_panel.dirty = false;
+  g_haveLocalSound = true;
 }
 
 // 顶部标签栏（状态 / 音效）
@@ -2104,15 +2235,21 @@ static void UpdateTray() {
     }
   }
 
-  HICON ic = MakeTrayIcon();
+  // ★ 托盘图标只在电量/在线态变化时重画；tooltip 只在文本变化时 NIM_MODIFY。
+  //   以前每 2 秒 GetHICON + Shell_NotifyIcon，命中过 141~250ms 的慢日志。
+  static int  s_trayIconKey = -999;
+  static HICON g_trayIcon = nullptr;
+  int iconKey = g_trayActive ? g_trayBatt : -2;
+  if (!g_trayIcon || iconKey != s_trayIconKey) {
+    HICON nic = MakeTrayIcon();
+    if (nic) {
+      if (g_trayIcon) DestroyIcon(g_trayIcon);
+      g_trayIcon = nic;
+      s_trayIconKey = iconKey;
+    }
+  }
+  HICON ic = g_trayIcon;
   DWORD t5 = GetTickCount();
-  NOTIFYICONDATAW nid = {};
-  nid.cbSize = sizeof(nid);
-  nid.hWnd = g_hwnd;
-  nid.uID = ID_TRAY;
-  nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-  nid.uCallbackMessage = WM_TRAYICON;
-  nid.hIcon = ic;
 
   std::wstring tip = L"音频控制台\n";
   if (g_battery >= 0) {
@@ -2126,15 +2263,25 @@ static void UpdateTray() {
     tip += b;
   }
   tip += L"输出: " + curName;
-  wcsncpy(nid.szTip, tip.c_str(), 127);
 
   std::wstring curId2 = g_audio.DefaultId(eConsole);
   DWORD t6 = GetTickCount();
   static bool added = false;
-  if (!added) { Shell_NotifyIconW(NIM_ADD, &nid); added = true; }
-  else        Shell_NotifyIconW(NIM_MODIFY, &nid);
+  static std::wstring s_lastTip;
+  if (!added || tip != s_lastTip) {
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = ID_TRAY;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = ic;
+    wcsncpy(nid.szTip, tip.c_str(), 127);
+    if (!added) { Shell_NotifyIconW(NIM_ADD, &nid); added = true; }
+    else        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    s_lastTip = tip;
+  }
   DWORD t7 = GetTickCount();
-  if (ic) DestroyIcon(ic);
   if (t7 - t0 > 200) {
     Log(L"UpdateTray detail: endpoints=%lu probe=%lu resize=%lu icon=%lu defid=%lu nid=%lu total=%lu",
         t1-t0, t2-t1, t3-t2, t5-t4, t6-t5, t7-t6, t7-t0);
@@ -2179,6 +2326,20 @@ static void RefreshBroadcastInput() {
   if (newest.empty()) return;
 
   std::wstring path = std::wstring(kDir) + L"\\" + newest;
+  // ★ 文件没变就跳过读盘（以前每 5 秒读尾部 256KB，机械盘/杀软扫描时能卡 1~2 秒）
+  {
+    static std::wstring lastPath;
+    static ULONGLONG lastSz = ~0ULL;
+    static FILETIME lastFt = {};
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+      ULONGLONG sz = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+      if (path == lastPath && sz == lastSz &&
+          ::CompareFileTime(&fad.ftLastWriteTime, &lastFt) == 0)
+        return;
+      lastPath = path; lastSz = sz; lastFt = fad.ftLastWriteTime;
+    }
+  }
   FILE* f = _wfopen(path.c_str(), L"rb");
   if (!f) return;
   fseek(f, 0, SEEK_END);
@@ -2258,6 +2419,16 @@ static void AutoDecide() {
   if (g_recAutoSwitch) AutoDecideInput();
 
   if (!g_autoSwitch) return;
+  // 手动固定的输出设备：存在且仍是默认就保持；设备消失/默认被改走则释放 pin
+  if (!g_pinOutputId.empty()) {
+    bool exists = false;
+    for (auto& e : g_eps) if (e.id == g_pinOutputId) { exists = true; break; }
+    std::wstring cur0 = g_audio.DefaultId(eConsole);
+    if (exists && cur0 == g_pinOutputId) return;
+    Log(L"output: pin released (exists=%d, defaultMoved=%d) -> auto resumes",
+        (int)exists, (int)(cur0 != g_pinOutputId));
+    g_pinOutputId.clear();
+  }
   bool uncertain = false;
   const Endpoint* want = g_strategy.Pick(g_eps, g_probe, &uncertain);
   std::wstring cur = g_audio.DefaultId(eConsole);
@@ -2282,6 +2453,7 @@ static void AutoDecide() {
 // ============================================================================
 
 static void ApplySoundToDevice2();
+static void SyncApoEq();
 static void UpdateTray();
 
 // ---------------- 托盘气泡提示 ----------------
@@ -2354,7 +2526,7 @@ static void CheckAutoRestore() {
       Log(L"watchdog: headset offline while it was the default output");
   } else if (!wasOnline && nowOnline) {
     // 刚回来
-    if (g_restoreOn && g_eposWasDefault) {
+    if (g_restoreOn && g_eposWasDefault && g_pinOutputId.empty()) {
       std::wstring cur = g_audio.DefaultId(eConsole);
       for (auto& e : g_eps) {
         if (e.kind != KIND_EPOS) continue;
@@ -2519,8 +2691,12 @@ static void UpdateMicMeter() {
 // 限制：报告只在按键时发送，所以程序启动后需要用户按一次 ANC 才能同步状态。
 static std::atomic<bool> g_ancRun{false};
 static std::thread       g_ancThread;
-// ANC 线程只置脏标志，真正落盘交给主线程（避免两个线程同时 fopen("w") 写坏配置）
-static std::atomic<bool> g_ancDirty{false};
+// ANC 线程只写原子事件槽并置脏标志，g_app/落盘都交给主线程
+// （以前工作线程直接写 g_app.ancState/ancLevel/ancAt，形式上是数据竞争）。
+static std::atomic<bool>  g_ancDirty{false};
+static std::atomic<int>   g_ancEvState{-1};
+static std::atomic<int>   g_ancEvLevel{-1};
+static std::atomic<DWORD> g_ancEvAt{0};
 
 static std::wstring FindAncHidPath() {
   auto lowcopy = [](std::wstring s) {
@@ -2632,14 +2808,13 @@ static void AncMonitorLoop() {
           int w5 = buf[11] | (buf[12] << 8);
           int w8 = buf[17] | (buf[18] << 8);
           if (w8 == 0 || w8 == 1) {
-            g_app.ancAt = GetTickCount();     // 只有真实事件才算"同步过"
-            if (w8 != g_app.ancState || w5 != g_app.ancLevel) {
-              g_app.ancState = w8;
-              g_app.ancLevel = w5;
-              Log(L"anc: state=%d level=%d (event w2=%d)", w8, w5, w2);
-              g_ancDirty = true;                 // 由主线程落盘
-              if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
-            }
+            // 只写原子槽 + 置脏；主线程在 WM_TIMER 里合入 g_app 并落盘
+            g_ancEvAt = GetTickCount();
+            g_ancEvState = w8;
+            g_ancEvLevel = w5;
+            Log(L"anc: state=%d level=%d (event w2=%d)", w8, w5, w2);
+            g_ancDirty = true;
+            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
           } else if (w8 != 40) {
             // 心跳的占位值不只有 0x28：有线/USB 直连模式下是 60(0x3C)、80、100
             // （实测 2026-12-23），每 ~1.5 秒一条。以前无脑打日志，日志被刷到
@@ -2676,7 +2851,11 @@ static void StopAncMonitor() {
 //   cs2.exe = ESPORT
 //   obs64.exe = MUSIC
 // 只在"前台进程变化"时才查表，空闲时零开销。
-struct AppRule { std::wstring exe; std::wstring key; };
+struct AppRule {
+  std::wstring exe;
+  std::wstring key;      // EQ 预设 KEY（空 = 只切设备）
+  std::wstring device;   // 可选：输出设备名关键词（空 = 不动设备）
+};
 static std::vector<AppRule> g_appRules;
 static std::wstring g_fgExe;          // 上一次的前台进程名（小写）
 
@@ -2699,33 +2878,58 @@ static void LoadAppRules() {
   FILE* f = _wfopen(p.c_str(), L"r, ccs=UTF-8");
   if (!f) {
     // 首次运行：写一份带示例的模板，用户自己改
-    FILE* o = _wfopen(p.c_str(), L"w, ccs=UTF-8");
-    if (o) {
-      fwprintf(o, L"; 按前台应用自动切换 EQ 预设\n");
-      fwprintf(o, L"; 格式: <进程名小写> = <预设 KEY>\n");
-      fwprintf(o, L"; 可用 KEY: MUSIC / MOVIE / ESPORT / FLAT / CUSTOM\n");
-      fwprintf(o, L";\n; cs2.exe = ESPORT\n; valorant.exe = ESPORT\n; obs64.exe = MUSIC\n");
-      fclose(o);
-      Log(L"profiles.txt template created");
+    {
+      std::string tmpl =
+        "; 按前台应用自动切换：场景规则\n"
+        "; 格式: <进程名小写> = [预设 KEY] [| device=输出设备名关键词]\n"
+        "; 可用 KEY: MUSIC / MOVIE / ESPORT / FLAT / 自定义预设 KEY\n"
+        "; 进入该程序时切换；切走/退出时恢复进入前的输出设备与预设\n"
+        ";\n"
+        "; cs2.exe = ESPORT | device=EPOS\n"
+        "; spotify.exe = MUSIC | device=Speakers\n"
+        "; obs64.exe = MUSIC\n";
+      if (WriteTextAtomic(p, tmpl)) Log(L"profiles.txt template created");
     }
     return;
   }
-  wchar_t line[256];
-  while (fgetws(line, 256, f)) {
+  wchar_t line[512];
+  auto trim = [](std::wstring& s) {
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' ||
+                          s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+    size_t i = 0; while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) i++;
+    s = s.substr(i);
+  };
+  while (fgetws(line, 512, f)) {
     if (line[0] == L';' || line[0] == L'#' || line[0] == L'\n' || line[0] == 0) continue;
     wchar_t* eq = wcschr(line, L'=');
     if (!eq) continue;
     *eq = 0;
     std::wstring exe = wlower(line);
-    std::wstring key = eq + 1;
-    auto trim = [](std::wstring& s) {
-      while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' ||
-                            s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
-      size_t i = 0; while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) i++;
-      s = s.substr(i);
-    };
-    trim(exe); trim(key);
-    if (!exe.empty() && !key.empty()) g_appRules.push_back({ exe, key });
+    trim(exe);
+    std::wstring rhs = eq + 1;
+    // 右侧按 | 分段：第一段/ preset= / device=（out/output 同义）
+    AppRule r; r.exe = exe;
+    size_t pos = 0;
+    while (pos <= rhs.size()) {
+      size_t bar = rhs.find(L'|', pos);
+      std::wstring part = rhs.substr(pos, bar == std::wstring::npos ? std::wstring::npos : bar - pos);
+      trim(part);
+      if (!part.empty()) {
+        size_t ke = part.find(L'=');
+        if (ke != std::wstring::npos) {
+          std::wstring k = wlower(part.substr(0, ke)); trim(k);
+          std::wstring v = part.substr(ke + 1); trim(v);
+          if (k == L"device" || k == L"out" || k == L"output") r.device = v;
+          else if (k == L"preset" || k == L"eq") r.key = v;
+          else if (r.key.empty()) r.key = v;
+        } else if (r.key.empty()) {
+          r.key = part;
+        }
+      }
+      if (bar == std::wstring::npos) break;
+      pos = bar + 1;
+    }
+    if (!r.exe.empty() && (!r.key.empty() || !r.device.empty())) g_appRules.push_back(r);
   }
   fclose(f);
   Log(L"profiles.txt loaded: %d rule(s)", (int)g_appRules.size());
@@ -2734,13 +2938,14 @@ static void LoadAppRules() {
 // 把内存规则写回 profiles.txt（界面化编辑的持久化）
 static void SaveAppRules() {
   std::wstring p = ExeDirPath(L"profiles.txt");
-  FILE* f = _wfopen(p.c_str(), L"w, ccs=UTF-8");
-  if (!f) { Log(L"profiles.txt save failed"); return; }
-  fwprintf(f, L"; 按前台应用自动切换 EQ 预设\n");
-  fwprintf(f, L"; 格式: <进程名小写> = <预设 KEY>\n");
-  for (const auto& r : g_appRules)
-    fwprintf(f, L"%ls = %ls\n", r.exe.c_str(), r.key.c_str());
-  fclose(f);
+  std::string out = "; 按前台应用自动切换：场景规则\n"
+                    "; 格式: <进程名小写> = [预设 KEY] [| device=输出设备名关键词]\n";
+  for (const auto& r : g_appRules) {
+    out += Utf8FromWide(r.exe) + " = " + Utf8FromWide(r.key);
+    if (!r.device.empty()) out += " | device=" + Utf8FromWide(r.device);
+    out += "\n";
+  }
+  if (!WriteTextAtomic(p, out)) { Log(L"profiles.txt save failed"); return; }
   Log(L"profiles.txt saved: %d rule(s)", (int)g_appRules.size());
 }
 
@@ -2795,31 +3000,138 @@ static std::wstring ForegroundExe() {
   return out;
 }
 
-static void CheckAppPreset() {
-  if (!g_appPresetOn || g_appRules.empty()) return;
-  std::wstring exe = ForegroundExe();
-  if (exe == g_fgExe) return;          // 前台没变，什么都不做
-  g_fgExe = exe;
-  if (exe.empty()) return;
+// ---- 场景规则状态：进入规则时保存原状态，离开时恢复 ----
+struct RuleState {
+  bool active = false;
+  std::wstring exe;            // 当前生效规则的进程名
+  std::wstring savedOutId;     // 进入前的默认输出端点
+  std::wstring savedPin;       // 进入前的手动 pin
+  int  savedPreset = -1;       // 进入前的 EQ 预设序号
+  bool changedOut = false;
+  bool changedPreset = false;
+};
+static RuleState g_ruleState;
 
-  for (const auto& r : g_appRules) {
-    if (r.exe != exe) continue;
-    for (size_t i = 0; i < g_app.presets.size(); i++) {
-      if (g_app.presets[i].key != r.key) continue;
-      if (g_app.currentPreset == (int)i) return;   // 已经是这个预设
-      eposfx::ApplyPresetTo(g_app.presets[i], g_app.sound);
-      g_app.currentPreset = (int)i;
-      g_panel.sound = g_app.sound;
-      ApplySoundToDevice2();
-      Log(L"profile: %ls -> preset %ls", exe.c_str(), r.key.c_str());
-      if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
-      return;
-    }
-    Log(L"profile: %ls matched but preset [%ls] not found", exe.c_str(), r.key.c_str());
-    return;
-  }
+static std::wstring ToLowerW(std::wstring s) {
+  for (auto& c : s) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+  return s;
 }
 
+// 不把焦点落在本程序窗口的瞬间当作"离开场景"（点开面板看设置不应触发还原）
+static bool ForegroundIsOwn() {
+  HWND h = GetForegroundWindow();
+  if (!h) return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(h, &pid);
+  return pid == GetCurrentProcessId();
+}
+
+static void RestoreRuleState(const wchar_t* why) {
+  if (!g_ruleState.active) return;
+  RuleState st = g_ruleState;
+  g_ruleState = RuleState{};
+  bool didOut = false, didPreset = false;
+  if (st.changedOut && !st.savedOutId.empty()) {
+    bool exists = false;
+    for (auto& e : g_eps) if (e.id == st.savedOutId) { exists = true; break; }
+    if (exists && g_audio.SetDefault(st.savedOutId)) {
+      didOut = true;
+      Log(L"rule: restore output -> [%ls]", st.savedOutId.c_str());
+    } else {
+      Log(L"rule: old output missing, keep current");
+    }
+  }
+  g_pinOutputId = st.savedPin;     // 还原进入前的 pin（可能为空）
+  if (st.changedPreset && st.savedPreset >= 0 &&
+      st.savedPreset < (int)g_app.presets.size() &&
+      g_app.currentPreset != st.savedPreset) {
+    eposfx::ApplyPresetTo(g_app.presets[st.savedPreset], g_app.sound);
+    g_app.currentPreset = st.savedPreset;
+    g_panel.sound = g_app.sound;
+    ApplySoundToDevice2();
+    didPreset = true;
+  }
+  Log(L"rule: left [%ls] (%ls) restoredOut=%d restoredPreset=%d",
+      st.exe.c_str(), why, (int)didOut, (int)didPreset);
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void ApplyRule(const AppRule& r, const std::wstring& exe) {
+  RuleState st;
+  st.active = true;
+  st.exe = exe;
+  st.savedOutId = g_audio.DefaultId(eConsole);
+  st.savedPin = g_pinOutputId;
+  st.savedPreset = g_app.currentPreset;
+
+  // 先切预设
+  if (!r.key.empty()) {
+    bool found = false;
+    for (size_t i = 0; i < g_app.presets.size(); i++) {
+      if (g_app.presets[i].key != r.key) continue;
+      found = true;
+      if (g_app.currentPreset != (int)i) {
+        eposfx::ApplyPresetTo(g_app.presets[i], g_app.sound);
+        g_app.currentPreset = (int)i;
+        g_panel.sound = g_app.sound;
+        ApplySoundToDevice2();
+        st.changedPreset = true;
+      }
+      break;
+    }
+    if (!found) Log(L"rule: [%ls] preset [%ls] not found", exe.c_str(), r.key.c_str());
+  }
+
+  // 再切输出设备（按名称关键词，忽略大小写；只匹配当前在线的播放端点）
+  if (!r.device.empty()) {
+    std::wstring want = ToLowerW(r.device);
+    const Endpoint* hit = nullptr;
+    for (auto& e : g_eps) {
+      if (e.kind == KIND_EXCLUDED) continue;
+      if (ToLowerW(e.name).find(want) != std::wstring::npos) { hit = &e; break; }
+    }
+    if (hit) {
+      std::wstring cur = g_audio.DefaultId(eConsole);
+      if (hit->id != cur && g_audio.SetDefault(hit->id)) {
+        g_pinOutputId = hit->id;     // 场景期间固定，避免被自动切换抢走
+        st.changedOut = true;
+        Log(L"rule: [%ls] device -> [%ls]", exe.c_str(), hit->name.c_str());
+      }
+    } else {
+      Log(L"rule: [%ls] device [%ls] not found", exe.c_str(), r.device.c_str());
+    }
+  }
+
+  g_ruleState = st;
+  Log(L"rule: enter [%ls] preset=[%ls] device=[%ls] changedOut=%d changedPreset=%d",
+      exe.c_str(), r.key.c_str(), r.device.c_str(), (int)st.changedOut, (int)st.changedPreset);
+}
+
+static void CheckAppPreset() {
+  if (ForegroundIsOwn()) return;               // 焦点在本程序：维持当前场景
+  std::wstring exe = ForegroundExe();
+  if (exe == g_fgExe) return;                  // 前台进程没变
+  g_fgExe = exe;
+
+  if (!g_appPresetOn) {
+    if (g_ruleState.active) RestoreRuleState(L"rules disabled");
+    return;
+  }
+  if (g_appRules.empty()) {
+    if (g_ruleState.active) RestoreRuleState(L"rules empty");
+    return;
+  }
+  const AppRule* match = nullptr;
+  for (const auto& r : g_appRules) if (r.exe == exe) { match = &r; break; }
+
+  if (g_ruleState.active) {
+    if (match && exe == g_ruleState.exe) return;   // 同一规则仍在前台
+    RestoreRuleState(L"foreground changed");
+    if (match) ApplyRule(*match, exe);              // 新前台也命中另一条规则
+    return;
+  }
+  if (match) ApplyRule(*match, exe);
+}
 
 static void ShowTrayMenu();
 static void ApplySoundToDevice2();
@@ -2828,25 +3140,48 @@ static void ApplySoundToDevice2();
 static void HandleMenuCmd(UINT id) {
   if (id == IDM_EXIT) { DestroyWindow(g_hwnd); return; }
   if (id == IDM_SHOW) {
-    g_winVisible = !g_winVisible;
-    ShowWindow(g_hwnd, g_winVisible ? SW_SHOW : SW_HIDE);
-    if (g_winVisible) SetForegroundWindow(g_hwnd);
+    if (IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd) && GetForegroundWindow() == g_hwnd) {
+      g_winVisible = false;
+      ShowWindow(g_hwnd, SW_HIDE);
+    } else {
+      ActivateMainWindow();
+    }
     UpdateTray();
     return;
   }
-  if (id == IDM_AUTOSW) { g_autoSwitch = !g_autoSwitch; InvalidateRect(g_hwnd, nullptr, FALSE); return; }
-  if (id == IDM_BATT_ALERT)  { g_battAlertOn = !g_battAlertOn; Log(L"tray: battery alert -> %d", (int)g_battAlertOn); return; }
-  if (id == IDM_AUTO_RESTORE){ g_restoreOn = !g_restoreOn;   Log(L"tray: auto restore -> %d", (int)g_restoreOn); return; }
-  if (id == IDM_APP_PRESET)  { g_appPresetOn = !g_appPresetOn; Log(L"tray: app preset -> %d", (int)g_appPresetOn);
-                               g_fgExe.clear(); return; }
-  if (id == IDM_RELOAD_RULES){ LoadAppRules(); return; }
+  if (id == IDM_AUTOSW) {
+    g_autoSwitch = !g_autoSwitch;
+    g_app.setAutoSwitch = g_autoSwitch;
+    if (g_autoSwitch) g_pinOutputId.clear();   // 重新开启自动 → 释放手动 pin
+    SaveSettings(CurrentSettings());
+    Log(L"tray: auto switch -> %d", (int)g_autoSwitch);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
+  if (id == IDM_BATT_ALERT) {
+    g_battAlertOn = !g_battAlertOn; g_app.setBattAlert = g_battAlertOn;
+    SaveSettings(CurrentSettings());
+    Log(L"tray: battery alert -> %d", (int)g_battAlertOn);
+    return;
+  }
+  if (id == IDM_AUTO_RESTORE) {
+    g_restoreOn = !g_restoreOn; g_app.setAutoRestore = g_restoreOn;
+    SaveSettings(CurrentSettings());
+    Log(L"tray: auto restore -> %d", (int)g_restoreOn);
+    return;
+  }
+  if (id == IDM_APP_PRESET) {
+    g_appPresetOn = !g_appPresetOn; g_app.setAppPreset = g_appPresetOn;
+    g_fgExe.clear();
+    SaveSettings(CurrentSettings());
+    Log(L"tray: app preset -> %d", (int)g_appPresetOn);
+    return;
+  }
+  if (id == IDM_RELOAD_RULES){ RestoreRuleState(L"rules reloaded"); LoadAppRules(); SyncAppRulesView(); g_fgExe.clear(); InvalidateRect(g_hwnd, nullptr, FALSE); return; }
   if (id == IDM_SETTINGS) {
     g_app.page = eui2::PAGE_SETTINGS;
     g_app.contentOffset = 0;
-    g_winVisible = true;
-    ShowWindow(g_hwnd, SW_SHOW);
-    SetForegroundWindow(g_hwnd);
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    ActivateMainWindow();
     return;
   }
 
@@ -2858,6 +3193,7 @@ static void HandleMenuCmd(UINT id) {
       g_app.currentPreset = idx;
       g_panel.sound = g_app.sound;
       ApplySoundToDevice2();
+      SavePresetSelection();
       Log(L"tray: preset applied -> %ls", g_app.presets[idx].key.c_str());
       InvalidateRect(g_hwnd, nullptr, FALSE);
     }
@@ -2890,8 +3226,7 @@ static void HandleMenuCmd(UINT id) {
     g_app.page = eui2::Navs()[id - IDM_PAGE_BASE].page;
     g_app.scroll.offset = 0;
     g_app.contentOffset = 0;
-    if (!g_winVisible) { g_winVisible = true; ShowWindow(g_hwnd, SW_SHOW); }
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    ActivateMainWindow();
     return;
   }
 }
@@ -3095,7 +3430,28 @@ static double SliderPct(int kind, POINT p) {
 }
 
 static void ApplySoundToDevice2() {
-  if (!g_pipe.Ready()) { Log(L"sound: pipe not ready"); return; }
+  // ★ EPOS 耳机离线（例如只插着有线 Aria 2、只用 Realtek 输出）：
+  //   不走 EPOS 私有 APO 通道，改为把扬声器 EQ 同步到 Equalizer APO 桥接。
+  if (!g_app.eposOnline) {
+    g_panel.dirty = false;
+    g_haveLocalSound = true;
+    g_soundDirtyAt = GetTickCount();
+    SyncApoEq();
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
+  if (!g_pipe.Ready()) {
+    // ★ EPOS 在线但管道还没就绪（服务启动中 / 官方 Gaming Suite 占着管道）：
+    //   以前直接 return，音效既没下发也没记成本地状态 —— 用户点了预设，
+    //   重启后曲线和高亮全丢。现在保留本地状态并挂起回推，管道就绪即补发。
+    Log(L"sound: pipe not ready (kept locally, will push when ready)");
+    g_panel.dirty = false;
+    g_haveLocalSound = true;
+    g_soundDirtyAt = GetTickCount();
+    g_soundRestorePending = true;
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
   epospipe::Client::ApoParams ap;
   ap.speakerEq9 = g_app.sound.speakerEq;
   ap.micEq9     = g_app.sound.micEq;
@@ -3120,8 +3476,15 @@ static void ApplySoundToDevice2() {
     g_pipe.Request(epospipe::Client::BuildSideTone((int)(g_app.sound.sideToneLevel + 0.5)));
   }
   g_panel.dirty = false;
+  g_haveLocalSound = true;           // 以本地音效为准（此后配置里的 sound_saved=1）
+  // ★ EPOS 在线、但默认输出是有线/主板声卡时，同一份 EQ 也经 APO 作用于那边；
+  //   立即同步一次，不用等 2 秒轮询（离线分支一直都会立即同步，两条路径对齐）。
+  SyncApoEq();
   g_soundDirtyAt = GetTickCount();   // 交给定时器防抖落盘
 }
+
+static void StartApoInstall(HWND hwnd);
+static void StartEqSelfTest(HWND hwnd);
 
 static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
   const eui2::Metrics& m = eui2::M();
@@ -3237,9 +3600,11 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     if (g_app.presets[h.index].builtin) break;
     std::wstring nm = g_app.presets[h.index].zh;
     g_app.presets.erase(g_app.presets.begin() + h.index);
-    if (g_app.currentPreset == h.index)      g_app.currentPreset = -1;
-    else if (g_app.currentPreset > h.index)  g_app.currentPreset--;
+    bool wasSel = (g_app.currentPreset == h.index);
+    if (wasSel) g_app.currentPreset = -1;
+    else if (g_app.currentPreset > h.index) g_app.currentPreset--;
     eposfx::SaveCustomPresets(g_app.presets);
+    if (wasSel) SavePresetSelection();
     Log(L"preset: deleted custom '%ls'", nm.c_str());
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     break;
@@ -3253,6 +3618,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     g_app.micPresetIdx = eui2::MatchMicPreset(g_app.sound.micEq);
     g_panel.sound = g_app.sound;     // 同步旧面板状态
     ApplySoundToDevice2();
+    SavePresetSelection();
     Log(L"sound: preset applied -> %ls", g_app.presets[h.index].key.c_str());
     break;
   }
@@ -3320,6 +3686,19 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       break;
     }
     // ---- 保存为自定义预设 ----
+    case eui2::ACT_CLEAR_EQ: {
+      for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = 0.0;
+      g_app.currentPreset = -1;
+      g_panel.sound = g_app.sound;
+      ApplySoundToDevice2();
+      Log(L"sound: speaker EQ cleared (flat)");
+      break;
+    }
+    case eui2::ACT_EQ_TEST: {
+      Log(L"eqtest: button clicked from sound page");
+      StartEqSelfTest(g_hwnd);
+      break;
+    }
     case eui2::ACT_SAVE: {
       int n = (int)eposfx::LoadCustomPresets().size() + 1;
       eposfx::Preset np;
@@ -3339,8 +3718,13 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       list.push_back(np);
       eposfx::SaveCustomPresets(list);
       g_presetReloadAt = 0;            // 立即重读
-      g_app.presets = eposfx::AllPresets();
+      ReloadPresets();
       g_presetReloadAt = GetTickCount();
+      // 刚保存的自定义预设就是当前曲线，高亮落到它身上（含重启后的还原）
+      if (!g_app.presets.empty()) {
+        g_app.currentPreset = (int)g_app.presets.size() - 1;
+        SavePresetSelection();
+      }
       Log(L"sound: saved custom preset #%d", n);
       break;
     }
@@ -3385,11 +3769,10 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
               g_app.currentInputId = ep.id;
               Log(L"input: switched to %ls", ep.name.c_str());
             } else {
-              g_autoSwitch = false;     // 手动切换 -> 暂停自动
-              g_app.setAutoSwitch = false;
-              SaveSettings(CurrentSettings());
+              // 手动切换 → 固定到该设备（不再修改/持久化「自动切换」开关）
+              g_pinOutputId = ep.id;
               g_app.currentOutputId = ep.id;
-              Log(L"output: switched to %ls", ep.name.c_str());
+              Log(L"output: switched to %ls (pinned to this device)", ep.name.c_str());
             }
             RefreshDevVolumes();
           }
@@ -3418,6 +3801,8 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     // ---- 应用规则：删除 ----
     case eui2::ACT_APP_DEL:
       if (h.index >= 0 && h.index < (int)g_appRules.size()) {
+        if (g_ruleState.active && g_appRules[h.index].exe == g_ruleState.exe)
+          RestoreRuleState(L"rule deleted");
         Log(L"profiles: removed [%ls = %ls]",
             g_appRules[h.index].exe.c_str(), g_appRules[h.index].key.c_str());
         g_appRules.erase(g_appRules.begin() + h.index);
@@ -3499,11 +3884,11 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       break;
 
     case eui2::ACT_SET_TOGGLE: {
-      bool* fields[10] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
+      bool* fields[11] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
                            &g_app.setAutoRestore, &g_app.setBattAlert, &g_app.setAppPreset,
                            &g_app.setHotkeys, &g_app.setVolOsd, &g_app.setAlwaysOnTop,
-                           &g_app.setRecAuto };
-      if (h.index >= 0 && h.index < 10) {
+                           &g_app.setRecAuto, &g_app.setApoEq };
+      if (h.index >= 0 && h.index < 11) {
         bool nv = !*fields[h.index];
         *fields[h.index] = nv;
         switch (h.index) {
@@ -3513,7 +3898,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
             Log(L"settings: autostart -> %d (reg ok=%d)", (int)g_app.setAutostart, (int)ok);
             break;
           }
-          case 2: g_autoSwitch   = nv; break;
+          case 2: g_autoSwitch   = nv; if (nv) g_pinOutputId.clear(); break;   // 重开自动 = 释放手动 pin
           case 3: g_restoreOn    = nv; break;
           case 4: g_battAlertOn  = nv; break;
           case 5: g_appPresetOn  = nv; g_fgExe.clear(); break;
@@ -3542,6 +3927,37 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
             g_recAutoSwitch = nv;
             Log(L"settings: auto-switch microphone -> %d", (int)nv);
             break;
+          case 10: { // 通用输出 EQ（Equalizer APO）
+            if (nv) {
+              std::wstring err;
+              if (!apoeq::EnsureInclude(err)) {
+                *fields[h.index] = false;       // 失败 → 保持关闭
+                Log(L"settings: apo eq enable failed: %ls", err.c_str());
+                g_app.apoOpen = true;
+                g_app.apoProgress = -1.0f;
+                if (!apoeq::Installed()) {
+                  // 未安装：显示应用内引导卡片（下载并安装 / 打开下载页 / 取消）
+                  g_app.apoMode = eui2::APO_MODE_INSTALL;
+                  g_app.apoMsg.clear();
+                } else {
+                  // 已安装但写不进去（config 权限）
+                  g_app.apoMode = eui2::APO_MODE_WRITEFAIL;
+                  g_app.apoMsg = err;
+                }
+                InvalidateRect(g_hwnd, nullptr, FALSE);
+              } else {
+                g_app.apoOpen = false;
+                g_apoLastSig.clear();
+                Log(L"settings: apo eq enabled");
+              }
+            } else {
+              std::wstring err;
+              apoeq::WriteEqFile(std::string(), err);   // 清空我们的 include 文件
+              g_apoLastSig.clear();
+              Log(L"settings: apo eq disabled");
+            }
+            break;
+          }
           default: break;
         }
         SaveSettings(CurrentSettings());
@@ -3769,6 +4185,491 @@ static void PollDeviceList() {
   g_app.serviceOk = true;
 }
 
+// 通用输出 EQ 同步：仅当开启且当前默认输出不是 EPOS/虚拟端点时，
+// 按"设备名 + 当前 9 段曲线"签名重写 Equalizer APO include 文件（不变则跳过）。
+static void SyncApoEq() {
+  if (!g_app.setApoEq) return;
+  const Endpoint* ep = nullptr;
+  for (auto& e : g_eps) if (e.id == g_app.currentOutputId) { ep = &e; break; }
+  if (!ep) return;
+  if (ep->kind == KIND_EPOS || ep->kind == KIND_VIRTUAL || ep->kind == KIND_EXCLUDED) return;
+  std::wstring sig = ep->name + L"|";
+  for (int i = 0; i < 9; i++) {
+    wchar_t b[24];
+    swprintf(b, 24, L"%.1f,", g_app.sound.speakerEq[i] * 100.0);
+    sig += b;
+  }
+  // config.txt 里已有 preamp 余量变了（例如用户改了默认 -6 dB）也要重算/重写 preamp
+  {
+    wchar_t b[32];
+    swprintf(b, 32, L"|hr%.1f", apoeq::BasePreampHeadroomDb(ep->name) * 10.0);
+    sig += b;
+  }
+  if (sig == g_apoLastSig) return;
+  std::string cfg = apoeq::BuildEqConfig(ep->name, g_app.sound.speakerEq);
+  std::wstring err;
+  if (apoeq::WriteEqFile(cfg, err)) {
+    g_apoLastSig = sig;
+    Log(L"apo: synced [%ls]", ep->name.c_str());
+  } else {
+    static std::wstring lastErr;
+    if (err != lastErr) { lastErr = err; Log(L"apo: write failed: %ls", err.c_str()); }
+  }
+}
+
+// ---- Equalizer APO 安装入口（下载 + 启动官方安装包）----
+static std::atomic<bool> g_apoBusy{false};
+static std::atomic<unsigned long long> g_apoDone{0};
+static std::atomic<unsigned long long> g_apoTotal{0};
+static int  g_apoDlMode = 0;         // 完成后交给 UI 线程的模式（eui2::APO_MODE_*）
+static std::wstring g_apoDlMsg;      // 失败原因/路径（后台写，UI 在 WM_APP_APO_DL 后读）
+static std::atomic<bool> g_apoBusyUi{false};
+
+static void ApoDlProgress(unsigned long long done, unsigned long long total, void*) {
+  g_apoDone.store(done, std::memory_order_relaxed);
+  if (total) g_apoTotal.store(total, std::memory_order_relaxed);
+}
+
+// 启动下载/安装流程；所有反馈都走应用内浮层（eui2 的 apoOpen/apoMode），不再弹 MessageBox。
+static void StartApoInstall(HWND hwnd) {
+  if (g_apoBusy.exchange(true)) {
+    // 已在下载：重新把浮层拉出来看进度
+    g_app.apoOpen = true;
+    g_app.apoMode = eui2::APO_MODE_DOWNLOADING;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+  const bool eng = g_app.english;
+  g_apoDone = 0;
+  g_apoTotal = 0;
+  g_app.apoOpen = true;
+  g_app.apoMode = eui2::APO_MODE_DOWNLOADING;
+  g_app.apoMsg.clear();
+  g_app.apoProgress = -1.0f;
+  g_app.apoDlStartTick = GetTickCount();
+  SetTimer(hwnd, 3, 100, nullptr);   // 进度刷新定时器
+  InvalidateRect(hwnd, nullptr, FALSE);
+  Log(L"apo: install flow started (download if not cached)");
+  std::thread([hwnd, eng] {
+    wchar_t tmp[MAX_PATH] = {0};
+    ::GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"eposwitch_apo";
+    ::CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring file = dir + L"\\EqualizerAPO_setup.exe";
+    std::wstring err;
+    bool ok = apoeq::ValidInstaller(file);
+    if (ok) {
+      Log(L"apo: reuse cached installer -> %ls", file.c_str());
+    } else {
+      ok = apoeq::DownloadInstaller(file, err, ApoDlProgress, nullptr);
+      if (!ok) Log(L"apo: download failed: %ls", err.c_str());
+    }
+    if (ok) {
+      Log(L"apo: installer ready -> %ls", file.c_str());
+      std::wstring rerr;
+      if (apoeq::RunInstaller(file, rerr)) {
+        g_apoDlMode = eui2::APO_MODE_LAUNCHED;
+        g_apoDlMsg.clear();
+        Log(L"apo: installer launched");
+      } else {
+        g_apoDlMode = eui2::APO_MODE_RUNFAIL;
+        g_apoDlMsg = file + L"\n" + rerr;
+        Log(L"apo: installer launch failed: %ls", rerr.c_str());
+      }
+    } else {
+      g_apoDlMode = eui2::APO_MODE_DLFAIL;
+      g_apoDlMsg = err.empty() ? (eng ? L"Network error" : L"网络错误") : err;
+    }
+    g_apoBusyUi = true;
+    g_apoBusy = false;
+    if (hwnd) ::PostMessageW(hwnd, WM_APP_APO_DL, 0, 0);
+  }).detach();
+}
+
+// ---------------- 通用输出 EQ 自检（系统回环实测） ----------------
+// 原理：经默认输出播放 9 个频点的低音量正弦（顺序 0.4s），同时用 WASAPI loopback
+// 把"APO 处理之后、发往驱动之前"的实际信号录回来，用最小二乘拟合各频点幅度，
+// 相对 1 kHz 换算成 dB，与设置曲线对比。用来回答"EQ 到底生效没有"，也能发现
+// 被 WASAPI 独占模式绕过、配置没写进去、输出设备选错等情况。
+static std::atomic<bool> g_eqTestBusy{false};
+static std::atomic<int>  g_eqTestTone{0};
+static int   g_eqTestVerdict = 0;      // 1 生效 / 2 未生效 / 3 无信号失败 / 4 曲线太平直
+static float g_eqTestExp[9]  = {};
+static float g_eqTestMeas[9] = {};
+static float g_eqTestDevMax  = 0.f;
+static std::wstring g_eqTestMsg;
+
+static void FinishEqTest(int verdict, const std::wstring& msg) {
+  g_eqTestVerdict = verdict;
+  g_eqTestMsg = msg;
+  g_eqTestTone = 0;
+  g_eqTestBusy = false;
+  if (g_hwnd) ::PostMessageW(g_hwnd, WM_APP_EQTEST, 0, 0);
+}
+
+// 列出当前正在发声的其他应用（排除本进程）；空 = 安静
+static std::wstring ActiveOtherAudio() {
+  std::wstring out;
+  IMMDeviceEnumerator* en = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en)
+    return out;
+  IMMDevice* dev = nullptr;
+  if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
+    IAudioSessionManager2* mgr = nullptr;
+    if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&mgr)) && mgr) {
+      IAudioSessionEnumerator* se = nullptr;
+      if (SUCCEEDED(mgr->GetSessionEnumerator(&se)) && se) {
+        int cnt = 0; se->GetCount(&cnt);
+        for (int i = 0; i < cnt; i++) {
+          IAudioSessionControl* ctl = nullptr;
+          if (FAILED(se->GetSession(i, &ctl)) || !ctl) continue;
+          AudioSessionState st = AudioSessionStateExpired;
+          ctl->GetState(&st);
+          if (st == AudioSessionStateActive) {
+            IAudioSessionControl2* c2 = nullptr;
+            DWORD pid = 0;
+            if (SUCCEEDED(ctl->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&c2)) && c2) {
+              c2->GetProcessId(&pid);
+              c2->Release();
+            }
+            if (pid && pid != GetCurrentProcessId()) {
+              wchar_t pn[MAX_PATH] = {0};
+              HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+              if (h) { DWORD sz = MAX_PATH; QueryFullProcessImageNameW(h, 0, pn, &sz); CloseHandle(h); }
+              std::wstring name = pn;
+              size_t sl = name.find_last_of(L'\\');
+              if (sl != std::wstring::npos) name = name.substr(sl + 1);
+              if (name.empty()) { wchar_t b[64]; swprintf(b, 64, L"PID %lu", (unsigned long)pid); name = b; }
+              if (out.find(name) == std::wstring::npos) {
+                if (!out.empty()) out += L"、";
+                out += name;
+              }
+            }
+          }
+          ctl->Release();
+        }
+        se->Release();
+      }
+      mgr->Release();
+    }
+    dev->Release();
+  }
+  en->Release();
+  return out;
+}
+
+// 最小二乘正弦幅度估计（已知频率；对任意相位无偏，不受 FFT 扇贝损失影响）
+static double FitToneAmp(const std::vector<float>& x, int sr, double freq) {
+  const double w = 2.0 * 3.14159265358979323846 * freq / sr;
+  double ss = 0, cc = 0, sc = 0, xs = 0, xc = 0;
+  for (size_t i = 0; i < x.size(); i++) {
+    double t = w * (double)i;
+    double sn = sin(t), cs = cos(t);
+    ss += sn * sn; cc += cs * cs; sc += sn * cs;
+    xs += (double)x[i] * sn; xc += (double)x[i] * cs;
+  }
+  double det = ss * cc - sc * sc;
+  if (fabs(det) < 1e-9) return 0.0;
+  double a = (xs * cc - xc * sc) / det;
+  double b = (xc * ss - xs * sc) / det;
+  return sqrt(a * a + b * b);
+}
+
+static void RunEqSelfTestWorker(std::array<double, 9> eq) {
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+  IMMDeviceEnumerator* en = nullptr;
+  IMMDevice* dev = nullptr;
+  IAudioClient *rc = nullptr, *cc = nullptr;
+  IAudioRenderClient* rcl = nullptr;
+  IAudioCaptureClient* ccl = nullptr;
+  WAVEFORMATEX *rwf = nullptr, *cwf = nullptr;
+
+  auto releaseAll = [&]() {
+    if (rcl) { rcl->Release(); rcl = nullptr; }
+    if (ccl) { ccl->Release(); ccl = nullptr; }
+    if (rc)  { rc->Release();  rc  = nullptr; }
+    if (cc)  { cc->Release();  cc  = nullptr; }
+    if (rwf) { CoTaskMemFree(rwf); rwf = nullptr; }
+    if (cwf) { CoTaskMemFree(cwf); cwf = nullptr; }
+    if (dev) { dev->Release(); dev = nullptr; }
+    if (en)  { en->Release();  en  = nullptr; }
+  };
+  auto fail = [&](const std::wstring& why) {
+    releaseAll();
+    for (int i = 0; i < 9; i++) g_eqTestMeas[i] = 0.0f;
+    g_eqTestDevMax = 0.0f;
+    FinishEqTest(3, why);
+    CoUninitialize();
+  };
+
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) || !en)
+    { fail(L"无法访问系统音频设备"); return; }
+  if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev)
+    { fail(L"找不到默认播放设备"); return; }
+  if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&rc)) || !rc)
+    { fail(L"无法打开播放端点（可能被独占程序占用）"); return; }
+  if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&cc)) || !cc)
+    { fail(L"无法打开回环采集端点（可能被独占或驱动不支持）"); return; }
+  if (FAILED(rc->GetMixFormat(&rwf)) || !rwf || FAILED(cc->GetMixFormat(&cwf)) || !cwf)
+    { fail(L"读取音频格式失败"); return; }
+  const bool rFloat = (rwf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                       rwf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) && rwf->wBitsPerSample == 32;
+  const bool cFloat = (cwf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                       cwf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) && cwf->wBitsPerSample == 32;
+  if (!rFloat || !cFloat)
+    { fail(L"系统混音格式不是 32 位浮点，无法测量"); return; }
+  if (FAILED(rc->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, rwf, nullptr)))
+    { fail(L"播放初始化失败（设备可能被独占）"); return; }
+  if (FAILED(cc->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, cwf, nullptr)))
+    { fail(L"回环初始化失败"); return; }
+  if (FAILED(rc->GetService(IID_PPV_ARGS(&rcl))) || !rcl ||
+      FAILED(cc->GetService(IID_PPV_ARGS(&ccl))) || !ccl)
+    { fail(L"获取音频接口失败"); return; }
+
+  UINT32 bufF = 0; rc->GetBufferSize(&bufF);
+  const int sr  = (int)rwf->nSamplesPerSec;
+  const int ch  = (int)rwf->nChannels;
+  const int csr = (int)cwf->nSamplesPerSec;
+  const int cch = (int)cwf->nChannels;
+
+  static const double kFreq[9] = {32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0};
+  const double dur = 0.40, gap = 0.08, fade = 0.015, amp = 0.05;
+  const double step = dur + gap;
+  const double total = step * 9.0 + 0.05;
+  std::vector<float> sig((size_t)(total * sr + 0.5), 0.0f);
+  const size_t fadeN = (size_t)(fade * sr);
+  const size_t toneN = (size_t)(dur * sr);
+  for (int k = 0; k < 9; k++) {
+    const size_t s0 = (size_t)((double)k * step * sr + 0.5);
+    for (size_t i = 0; i < toneN && s0 + i < sig.size(); i++) {
+      double env = 1.0;
+      if (i < fadeN) env = 0.5 - 0.5 * cos(3.14159265358979323846 * (double)i / (double)fadeN);
+      else if (i + fadeN > toneN) env = 0.5 - 0.5 * cos(3.14159265358979323846 * (double)(toneN - i) / (double)fadeN);
+      sig[s0 + i] = (float)(amp * env * sin(2.0 * 3.14159265358979323846 * kFreq[k] * ((double)i / (double)sr)));
+    }
+  }
+
+  std::vector<float> cap;
+  cap.reserve((size_t)((total + 0.45) * csr));
+  auto drainCap = [&]() {
+    UINT32 pkt = 0;
+    while (SUCCEEDED(ccl->GetNextPacketSize(&pkt)) && pkt > 0) {
+      BYTE* data = nullptr; UINT32 n = 0; DWORD flags = 0;
+      if (FAILED(ccl->GetBuffer(&data, &n, &flags, nullptr, nullptr))) break;
+      if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
+        const float* f = (const float*)data;
+        for (UINT32 i = 0; i < n; i++) {
+          float s = 0;
+          for (int c = 0; c < cch; c++) s += f[i * cch + c];
+          cap.push_back(cch > 1 ? s / (float)cch : s);
+        }
+      } else {
+        for (UINT32 i = 0; i < n; i++) cap.push_back(0.0f);
+      }
+      ccl->ReleaseBuffer(n);
+    }
+  };
+
+  // 先起回环流 110 ms 让其稳定（同时抽空缓冲），再开始播放
+  cc->Start();
+  {
+    DWORD w0 = GetTickCount();
+    while (GetTickCount() - w0 < 110) { drainCap(); Sleep(5); }
+  }
+  size_t capStart = cap.size();
+  rc->Start();
+  size_t pos = 0;
+  {
+    DWORD t0 = GetTickCount();
+    const DWORD playMs = (DWORD)((total + 0.30) * 1000.0);
+    while (GetTickCount() - t0 < playMs) {
+      UINT32 pad = 0;
+      if (SUCCEEDED(rc->GetCurrentPadding(&pad))) {
+        UINT32 avail = bufF - pad;
+        if (avail > 0) {
+          BYTE* data = nullptr;
+          if (SUCCEEDED(rcl->GetBuffer(avail, &data)) && data) {
+            float* f = (float*)data;
+            for (UINT32 i = 0; i < avail; i++) {
+              float v = (pos + i < sig.size()) ? sig[pos + i] : 0.0f;
+              for (int c = 0; c < ch; c++) f[i * ch + c] = v;
+            }
+            pos += avail;
+            rcl->ReleaseBuffer(avail, 0);
+          }
+        }
+      }
+      drainCap();
+      int done = (int)((double)pos / (step * sr));
+      if (done > 9) done = 9;
+      g_eqTestTone = done;
+      Sleep(8);
+    }
+  }
+  rc->Stop();
+  cc->Stop();
+
+  // 找测试音起点：capStart 之后第一个超过 30% 幅度的采样（= 播放链路延迟 + 32 Hz 起振）
+  size_t onset = (size_t)-1;
+  for (size_t i = capStart; i < cap.size(); i++) {
+    if (fabsf(cap[i]) > (float)(amp * 0.30)) { onset = i; break; }
+  }
+  if (onset == (size_t)-1) {
+    fail(L"回环没有采集到测试音：输出可能被 WASAPI 独占程序占用，或默认输出不是正在调节的设备");
+    return;
+  }
+
+  double amps[9] = {0};
+  for (int k = 0; k < 9; k++) {
+    long long a = (long long)onset + (long long)((k * step + 0.10) * csr);
+    long long b = (long long)onset + (long long)((k * step + 0.34) * csr);
+    if (a < 0) a = 0;
+    if (b > (long long)cap.size()) b = (long long)cap.size();
+    if (a >= b) { amps[k] = 0.0; continue; }
+    std::vector<float> seg(cap.begin() + (size_t)a, cap.begin() + (size_t)b);
+    amps[k] = FitToneAmp(seg, csr, kFreq[k]);
+  }
+
+  if (amps[5] < 5e-4) {
+    fail(L"测试音电平过低，未能测到 1 kHz 基准");
+    return;
+  }
+
+  for (int i = 0; i < 9; i++) {
+    double rel = (i == 5) ? 0.0 : 20.0 * log10((amps[i] + 1e-12) / amps[5]);
+    g_eqTestMeas[i] = (float)rel;
+  }
+
+  double maxRange = 0.0, maxDev = 0.0;
+  for (int i = 0; i < 9; i++) {
+    double expRel = eq[i] - eq[5];
+    if (fabs(expRel) > maxRange) maxRange = fabs(expRel);
+    if (fabs(expRel) >= 0.5) {
+      double dev = fabs((double)g_eqTestMeas[i] - expRel);
+      if (dev > maxDev) maxDev = dev;
+    }
+  }
+  g_eqTestDevMax = (float)maxDev;
+
+  releaseAll();
+
+  if (maxRange < 0.5) {
+    FinishEqTest(4, L"");
+  } else if (maxDev <= 1.2) {
+    FinishEqTest(1, L"");
+  } else {
+    wchar_t b[220];
+    swprintf(b, 220,
+             L"设置曲线与实测差异过大（最大偏差 %.1f dB）：APO 没有作用到当前输出。"
+             L"常见原因：该输出没在 Equalizer APO Configurator 里勾选、配置被其他软件改写，或播放走了 WASAPI 独占模式。",
+             maxDev);
+    FinishEqTest(2, b);
+  }
+  CoUninitialize();
+}
+
+static void StartEqSelfTestNow(HWND hwnd) {
+  if (g_eqTestBusy.exchange(true)) {
+    g_app.apoOpen = true;
+    g_app.apoMode = eui2::APO_MODE_EQTEST_RUN;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+  SyncApoEq();   // 先确保配置是最新的
+  std::array<double, 9> eq;
+  for (int i = 0; i < 9; i++) {
+    eq[i] = g_app.sound.speakerEq[i];
+    g_eqTestExp[i] = (float)(g_app.sound.speakerEq[i] - g_app.sound.speakerEq[5]);
+  }
+  g_eqTestTone = 0;
+  g_app.apoOpen = true;
+  g_app.apoMode = eui2::APO_MODE_EQTEST_RUN;
+  g_app.apoProgress = -1.0f;
+  g_app.apoDlStartTick = GetTickCount();
+  SetTimer(hwnd, 3, 100, nullptr);
+  InvalidateRect(hwnd, nullptr, FALSE);
+  Log(L"eqtest: started (1k-ref curve: %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f)",
+      eq[0], eq[1], eq[2], eq[3], eq[4], eq[5], eq[6], eq[7], eq[8]);
+  std::thread([eq]() { RunEqSelfTestWorker(eq); }).detach();
+}
+
+static void StartEqSelfTest(HWND hwnd) {
+  if (!g_app.setApoEq) {
+    g_app.eqTestVerdict = 3;
+    g_app.eqTestDevMax = 0.0f;
+    g_app.eqTestMsg = g_app.T(L"通用输出 EQ 还没开启：请先到 设置 → 通用输出 EQ（Equalizer APO）打开开关。",
+                              L"Generic output EQ is off: turn it on in Settings → Generic output EQ (Equalizer APO) first.");
+    g_app.apoOpen = true;
+    g_app.apoMode = eui2::APO_MODE_EQTEST_RESULT;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+  std::wstring playing = ActiveOtherAudio();
+  if (!playing.empty()) {
+    Log(L"eqtest: other audio active [%ls] -> ask to pause", playing.c_str());
+    g_app.apoMsg = playing;
+    g_app.apoOpen = true;
+    g_app.apoMode = eui2::APO_MODE_EQTEST_CONFIRM;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return;
+  }
+  StartEqSelfTestNow(hwnd);
+}
+
+// 浮层按钮动作（WM_LBUTTONDOWN 命中 CID_APO_BTN 时调用；index = eui2::APO_B_*）
+static void HandleApoBtn(int id) {
+  switch (id) {
+  case eui2::APO_B_TEST_START:
+    Log(L"eqtest: button start (mode=%d)", g_app.apoMode);
+    if (g_app.apoMode == eui2::APO_MODE_EQTEST_CONFIRM) StartEqSelfTestNow(g_hwnd);
+    else StartEqSelfTest(g_hwnd);
+    break;
+  case eui2::APO_B_TEST_AGAIN:
+    Log(L"eqtest: button run again");
+    StartEqSelfTest(g_hwnd);
+    break;
+  case eui2::APO_B_INSTALL:
+  case eui2::APO_B_RETRY:
+    Log(L"apo: button install/retry");
+    StartApoInstall(g_hwnd);
+    break;
+  case eui2::APO_B_OPENPAGE:
+    Log(L"apo: button open download page");
+    apoeq::OpenOfficialPage();
+    g_app.apoOpen = false;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    break;
+  case eui2::APO_B_CANCEL:
+  case eui2::APO_B_OK:
+    Log(L"apo: modal closed");
+    g_app.apoOpen = false;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    break;
+  case eui2::APO_B_HIDE:
+    Log(L"apo: modal hidden (download continues)");
+    g_app.apoOpen = false;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    break;
+  case eui2::APO_B_OPENFOLDER: {
+    wchar_t tmp[MAX_PATH] = {0};
+    ::GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"eposwitch_apo";
+    std::wstring params = L"/open,\"" + dir + L"\"";
+    ::ShellExecuteW(nullptr, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    Log(L"apo: open folder -> %ls", dir.c_str());
+    break;
+  }
+  case eui2::APO_B_OPENCFG: {
+    std::wstring cd = apoeq::ConfigDir();
+    if (!cd.empty()) ::ShellExecuteW(nullptr, L"explore", cd.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    Log(L"apo: open config dir -> %ls", cd.c_str());
+    break;
+  }
+  default: break;
+  }
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   switch (msg) {
     case WM_PAINT: Repaint(hwnd); return 0;
@@ -3777,6 +4678,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
     case WM_MOUSEWHEEL: {
       if (!g_newUi) break;
+      if (g_app.apoOpen) return 0;      // 模态浮层打开时不调音量
       int delta = GET_WHEEL_DELTA_WPARAM(w);
 
       // ★ 滚轮调音量：设备页 / 总览音量卡片 / 混音器三处统一处理。
@@ -3911,6 +4813,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_NCHITTEST: {
       LRESULT r = DefWindowProcW(hwnd, msg, w, l);
       if (r != HTCLIENT) return r;
+      if (g_app.apoOpen) return HTCLIENT;   // 模态浮层打开时窗口不可拖
       POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
       ScreenToClient(hwnd, &p);
       const eui2::Metrics& mm = eui2::M();
@@ -3987,6 +4890,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
     // ---- 录制全局快捷键：窗口拿到键盘焦点后收组合键 ----
     case WM_KEYDOWN: {
+      if (g_newUi && g_app.apoOpen) {
+        if (w == VK_ESCAPE) { g_app.apoOpen = false; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (w == VK_RETURN) {
+          int ids[3]; int n = eui2::ApoBtnIds(g_app, ids);
+          if (n > 0) HandleApoBtn(ids[0]);
+          return 0;
+        }
+        return 0;    // 模态期间不处理其他快捷键
+      }
       if (!g_newUi || g_hkCapture < 0) break;
       int i = g_hkCapture;
       UINT key = (UINT)w;
@@ -4049,6 +4961,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
       // ---- 新版界面 ----
       if (g_newUi) {
+        // Equalizer APO 浮层打开时只更新它的按钮悬停
+        if (g_app.apoOpen) {
+          eui2::HitInfo mh = eui2::HitTest(g_app, p);
+          if (mh.id != g_app.hoverId || mh.index != g_app.hoverIndex ||
+              mh.action != g_app.actionHint) {
+            g_app.hoverId = mh.id;
+            g_app.hoverIndex = mh.index;
+            g_app.actionHint = mh.action;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+          TrackMouseEvent(&tme);
+          return 0;
+        }
         // 音量拖动
         if (g_volDrag >= 0) {
           eui2::Layout L = eui2::ComputeLayout(g_app);
@@ -4206,6 +5132,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
       // ---- 新版界面 ----
       if (g_newUi) {
+        // Equalizer APO 模态浮层：只响应卡片按钮，吞掉其他一切点击
+        if (g_app.apoOpen) {
+          eui2::HitInfo mh = eui2::HitTest(g_app, p);
+          if (mh.id == eui2::CID_APO_BTN) HandleApoBtn(mh.index);
+          return 0;
+        }
         eui2::HitInfo h = eui2::HitTest(g_app, p);
         // ★ 关闭按钮：收进托盘（真正退出在托盘菜单里）
         if (h.id == eui2::CID_CLOSE) {
@@ -4353,7 +5285,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         BuildSwitchList(list);
         if (ht < (int)list.size()) {
           g_audio.SetDefault(list[ht]->id);
-          g_autoSwitch = false;   // 手动切换 → 暂停自动
+          g_pinOutputId = list[ht]->id;   // 手动切换 → 固定该设备
           UpdateTray();
           InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -4407,9 +5339,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
     case WM_TRAYICON:
       if (LOWORD(l) == WM_LBUTTONUP) {
-        g_winVisible = !g_winVisible;
-        ShowWindow(hwnd, g_winVisible ? SW_SHOW : SW_HIDE);
-        if (g_winVisible) SetForegroundWindow(hwnd);
+        // 只有"窗口就在前台"才收起；隐藏 / 被别的软件盖住 / 最小化 时一律拉回前台
+        // （以前是死板切换可见性：被盖住时点托盘先隐藏、再点才显示，像回不来一样）
+        if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd) {
+          g_winVisible = false;
+          ShowWindow(hwnd, SW_HIDE);
+        } else {
+          ActivateMainWindow();
+        }
       } else if (LOWORD(l) == WM_RBUTTONUP) {
         ShowTrayMenu();
       }
@@ -4419,11 +5356,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       int id = LOWORD(w);
       if (id == IDM_FX) {
         g_showFx = true;
-        g_winVisible = true;
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
+        ActivateMainWindow();
         UpdateTray();
-        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
       HandleMenuCmd((UINT)id);
@@ -4468,6 +5402,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         g_app.currentPreset = next;
         g_panel.sound = g_app.sound;
         ApplySoundToDevice2();
+        SavePresetSelection();
         Log(L"hotkey: preset -> %ls", g_app.presets[next].key.c_str());
         TrayBalloon(g_app.english ? L"EQ preset" : L"EQ 预设",
                     (g_app.english ? g_app.presets[next].en : g_app.presets[next].zh).c_str(),
@@ -4493,8 +5428,41 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       return 0;
     }
 
+    case WM_APP_EQTEST: {
+      if (g_eqTestBusy) break;
+      KillTimer(hwnd, 3);
+      g_app.apoOpen = true;
+      g_app.apoMode = eui2::APO_MODE_EQTEST_RESULT;
+      g_app.apoProgress = -1.0f;
+      g_app.eqTestVerdict = g_eqTestVerdict;
+      g_app.eqTestDevMax = g_eqTestDevMax;
+      for (int i = 0; i < 9; i++) {
+        g_app.eqTestExp[i] = g_eqTestExp[i];
+        g_app.eqTestMeas[i] = g_eqTestMeas[i];
+      }
+      g_app.eqTestMsg = g_eqTestMsg;
+      Log(L"eqtest: result verdict=%d maxDev=%.2f dB", g_app.eqTestVerdict, g_app.eqTestDevMax);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      break;
+    }
+    case WM_APP_APO_DL: {
+      if (g_apoBusy || !g_apoBusyUi.exchange(false)) break;
+      KillTimer(hwnd, 3);
+      g_app.apoOpen = true;
+      g_app.apoMode = g_apoDlMode;
+      g_app.apoMsg = g_apoDlMsg;
+      g_app.apoProgress = -1.0f;
+      Log(L"apo: install flow finished mode=%d", g_apoDlMode);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      break;
+    }
     case WM_APP_BOOT: {
       DWORD tB = GetTickCount();
+      // 启动时修一次 APO 配置：确保 include 存在、并停用官方默认 example.txt 低音示例
+      if (g_app.setApoEq) {
+        std::wstring aerr;
+        if (!apoeq::EnsureInclude(aerr)) Log(L"apo: ensure include failed: %ls", aerr.c_str());
+      }
       LoadAppRules();
       SyncAppRulesView();
       StartAncMonitor();     // ANC 开关 HID 只读监听（按键时上报）
@@ -4514,6 +5482,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
 
     case WM_TIMER: {
+      // 定时器 3：Equalizer APO 下载进度刷新（100ms，仅下载中运行）
+      if (w == 3) {
+        if (g_app.apoMode == eui2::APO_MODE_DOWNLOADING && g_apoBusy) {
+          unsigned long long done = g_apoDone.load(std::memory_order_relaxed);
+          unsigned long long total = g_apoTotal.load(std::memory_order_relaxed);
+          g_app.apoProgress = (total > 0) ? (float)((double)done / (double)total) : -1.0f;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (g_app.apoMode == eui2::APO_MODE_EQTEST_RUN && g_eqTestBusy) {
+          int done = g_eqTestTone.load(std::memory_order_relaxed);
+          g_app.apoProgress = (done > 0) ? (float)done / 9.0f : -1.0f;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        } else {
+          KillTimer(hwnd, 3);
+        }
+        return 0;
+      }
       // 定时器 2：麦克风页的实时电平（80ms，仅在"测试已开启"时运行）
       if (w == 2) { UpdateMicMeter(); return 0; }
       DWORD tt0 = GetTickCount();
@@ -4524,9 +5508,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       CheckBatteryAlert();     // 低电量提醒（20% / 10% 各一次）
       CheckAutoRestore();      // 耳机回来自动切回输出
       CheckAppPreset();        // 按前台应用切预设
-      if (g_ancDirty) {        // ANC 状态变了（HID 线程置位），在这里落盘
-        g_ancDirty = false;
-        SaveSettings(CurrentSettings());
+      if (g_ancDirty.exchange(false)) {   // ANC 事件：主线程合入状态并落盘
+        int st = g_ancEvState.load();
+        int lv = g_ancEvLevel.load();
+        DWORD at = g_ancEvAt.load();
+        if ((st == 0 || st == 1) &&
+            (g_app.ancState != st || g_app.ancLevel != lv || g_app.ancAt != at)) {
+          g_app.ancState = st;
+          g_app.ancLevel = lv;
+          g_app.ancAt = at;
+          SaveSettings(CurrentSettings());
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
       }
       // 默认输出换了 → 音量回调要重新挂到新端点上，否则 OSD 不跟着切
       {
@@ -4568,16 +5561,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         // 快捷键状态同步给 UI（3 个短字符串，可忽略开销）
         HkSyncView();
         g_app.hkMsg = (g_hkMsg.empty() || GetTickCount() - g_hkMsgAt > 5000) ? L"" : g_hkMsg;
-        // ★ 预设列表读取要扫目录 + 解析文件，实测能到 5 秒。
-        //   不要每 2 秒重读：改为 20 秒一次；保存/捕获后把 g_presetReloadAt 清零立即重读。
+        // ★ 预设只在 presets.txt 变化（或保存/捕获后强制清零）时重读；
+        //   每 20 秒只做一次 GetFileAttributesEx，避免周期性在 UI 线程解析文件。
         if (g_presetReloadAt == 0 || GetTickCount() - g_presetReloadAt > 20000) {
-          g_app.presets = eposfx::AllPresets();
+          static ULONGLONG lastSz = ~0ULL;
+          static FILETIME lastFt = {};
+          WIN32_FILE_ATTRIBUTE_DATA fad;
+          bool have = ::GetFileAttributesExW(eposfx::PresetStorePath().c_str(),
+                                             GetFileExInfoStandard, &fad) != FALSE;
+          ULONGLONG sz = have ? (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
+          bool changed = (g_presetReloadAt == 0) || !have || sz != lastSz ||
+                         ::CompareFileTime(&fad.ftLastWriteTime, &lastFt) != 0;
+          if (changed) {
+            ReloadPresets();
+            lastSz = sz;
+            if (have) lastFt = fad.ftLastWriteTime;
+          }
           g_presetReloadAt = GetTickCount();
         }
         g_app.endpoints = &g_eps;
         g_app.captureEndpoints = &g_epc;
         g_app.currentOutputId = g_audio.DefaultId(eConsole);
         g_app.currentInputId  = g_audio.DefaultId(eConsole, true);
+        SyncApoEq();
         // 音量：从 Windows 端点读（拖动中不要覆盖，否则滑块会跳）
         if (g_volDrag < 0) {
           std::wstring sid = g_audio.DefaultId(eConsole);
@@ -4601,7 +5607,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       return 0;
     }
 
+    case WM_CLOSE:
+      // Alt+F4（窗口进了 Alt+Tab 后更容易误触）：按「关闭按钮收进托盘」设置处理
+      if (g_app.setCloseToTray) {
+        g_winVisible = false;
+        ShowWindow(hwnd, SW_HIDE);
+        Log(L"close: WM_CLOSE -> hide to tray");
+      } else {
+        DestroyWindow(hwnd);
+      }
+      return 0;
+
     case WM_DESTROY:
+      // 退出前把还没落盘的音效/预设选择刷下去（防抖窗口内点「退出」不丢状态）
+      if (g_soundDirtyAt) {
+        g_soundDirtyAt = 0;
+        SaveSettings(CurrentSettings());
+      }
       PostQuitMessage(0);
       return 0;
   }
@@ -4709,6 +5731,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   HDC sdc = GetDC(nullptr);
   g_dpi = GetDeviceCaps(sdc, LOGPIXELSX);
   ReleaseDC(nullptr, sdc);
+  eui2::SetDpi((int)g_dpi);   // ★ 必须把 DPI 注入 eui2，否则它一直按 96 算布局
   SW = S(BASE_W); SH = S(BASE_H);
 
   // ★ 窗口尺寸必须与 eui2::Metrics 一致，否则 UI 坐标全错
@@ -4738,9 +5761,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   // ★ 不再创建即置顶：默认跟随系统 Z 序，避免挡住全屏游戏/视频。
   //   需要置顶的人在设置里打开「窗口置顶」（WS_EX_TOPMOST 是创建期样式，
   //   运行时只能靠 SetWindowPos 切，见 ApplyTopMost）。
-  g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW,
+  // ★ WS_EX_APPWINDOW（原来 WS_EX_TOOLWINDOW）：TOOLWINDOW 会把窗口从任务栏和
+  //   Alt+Tab 列表里彻底排除，点了托盘图标出界面后没法 Alt+Tab 切回；改用 APPWINDOW
+  //   保留无边框外观的同时拥有任务栏按钮与 Alt+Tab 条目；WS_MINIMIZEBOX 让任务栏
+  //   点击可以最小化/还原。
+  g_hwnd = CreateWindowExW(WS_EX_APPWINDOW,
                            wc.lpszClassName, L"eposwitch",
-                           WS_POPUP, x, y, SW, SH,
+                           WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, x, y, SW, SH,
                            nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
   if (wc.hIcon)   SendMessageW(g_hwnd, WM_SETICON, ICON_BIG,   (LPARAM)wc.hIcon);
@@ -4752,6 +5779,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   SetWindowRgn(g_hwnd, rgn, TRUE);
 
   // 恢复全部设置（语言 + 各开关 + 开机启动状态）
+  // ★ 预设列表必须先读进来：ApplySettings 要按 preset_sel / 曲线反推恢复预设高亮，
+  //   以前 g_app.presets 在这里还是空的，重启后高亮永远丢失（用户实测报的 bug）。
+  ReloadPresets();
   { AppSettings a = LoadSettings(); ApplySettings(a); }
   ApplyTopMost(g_app.setAlwaysOnTop);
 
@@ -4779,8 +5809,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
         std::string resp1;
         g_pipe.Request(epospipe::Client::BuildDeviceListQuery(), &resp1, 9000, "\"DeviceList\"");
         std::string resp2;
+        if (!g_pipeRun) break;
         g_pipe.Request(epospipe::Client::BuildDeviceQuery(), &resp2, 4000, "\"messageType\":\"22\"");
-        Sleep(1500);
+        // 可中断的 1.5 秒间隔：退出时最多等 100ms，不会卡到 Sleep 结束
+        for (int i = 0; i < 15 && g_pipeRun; i++) Sleep(100);
       }
     });
   } else {
@@ -4809,6 +5841,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   { NOTIFYICONDATAW n = {}; n.cbSize = sizeof(n); n.hWnd = g_hwnd; n.uID = ID_TRAY;
     Shell_NotifyIconW(NIM_DELETE, &n); }
   g_pipeRun = false;
+  g_pipe.CancelPending();          // 打断后台线程里正在等待的 Request（最长 9s）
   if (g_pipeThread.joinable()) g_pipeThread.join();
   g_pipe.Stop();
   StopAncMonitor();

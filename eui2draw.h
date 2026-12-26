@@ -609,6 +609,47 @@ inline void DrawSound(Graphics& g, AppState& st) {
     auto S = [dd](int v) { return MulDiv(v, dd, 96); };
     const Theme& t = eui::T();
     Layout L = ComputeLayout(st);
+    const bool genericSound = !st.eposOnline;
+
+    // ---- 通用输出模式：顶部说明当前 EQ 通过 Equalizer APO 作用于哪个设备 ----
+    if (genericSound) {
+        RectF b((REAL)L.contentX, (REAL)L.apoBannerY, (REAL)L.contentW, (REAL)L.apoBannerH);
+        FillRound(g, b, (REAL)10, t.surface);
+        StrokeRound(g, b, (REAL)10, st.setApoEq ? t.accent : t.warn, 1.0f);
+        RectF bar(b.X + (REAL)S(14), b.Y + (REAL)S(12), (REAL)S(3), b.Height - (REAL)S(24));
+        FillRound(g, bar, (REAL)S(1.5f), st.setApoEq ? t.accent : t.warn);
+        TextLeft(g, b.X + (REAL)S(28), b.Y + (REAL)S(10),
+                 st.T(L"通用输出 EQ · Equalizer APO", L"Generic output EQ · Equalizer APO"),
+                 MakeF(S(12), true), t.text);
+        std::wstring outName;
+        if (st.endpoints) {
+            for (const auto& ep : *st.endpoints)
+                if (ep.id == st.currentOutputId) { outName = ep.name; break; }
+        }
+        wchar_t line[512];
+        if (st.setApoEq) {
+            swprintf(line, 512,
+                     st.T(L"当前作用于 %ls · 所有应用全局生效，改预设 / 拖曲线即时写入",
+                          L"Active on %ls · system-wide, preset and curve edits apply live"),
+                     outName.empty() ? st.T(L"当前输出", L"current output") : outName.c_str());
+        } else {
+            wcscpy(line, st.T(L"未开启：请先到 设置 → 通用输出 EQ（Equalizer APO）打开开关",
+                              L"Off: turn on  Settings → Generic output EQ (Equalizer APO) first"));
+        }
+        {
+            StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
+            sf.SetTrimming(StringTrimmingEllipsisCharacter); sf.SetFormatFlags(StringFormatFlagsNoWrap);
+            SolidBrush br(st.setApoEq ? t.textDim : t.warn);
+            Font fLine = MakeF(S(11));
+            g.DrawString(line, -1, &fLine,
+                         RectF(b.X + (REAL)S(28), b.Y + (REAL)S(30), b.Width - (REAL)S(104), (REAL)S(24)),
+                         &sf, &br);
+        }
+        RectF pill(b.X + b.Width - (REAL)S(82), b.Y + (REAL)S(19), (REAL)S(64), (REAL)S(26));
+        FillRound(g, pill, (REAL)S(13), st.setApoEq ? t.accentSoft : Color(255, 0x3A, 0x2C, 0x1E));
+        TextCenter(g, pill, st.setApoEq ? st.T(L"已生效", L"Active") : st.T(L"未开启", L"Off"),
+                   MakeF(S(11), true), st.setApoEq ? t.accent : t.warn);
+    }
 
     Font fSec = MakeF(S(13), true);
     Font fCard = MakeF(S(13), true);
@@ -709,7 +750,8 @@ inline void DrawSound(Graphics& g, AppState& st) {
                      RectF(cx - bandW / 2, top + h + (REAL)S(10), bandW, (REAL)16), &cf, &brt);
     }
 
-    // ---- 效果 ----
+    // ---- 效果 / 数值：EPOS 耳机专属，通用输出模式（EPOS 离线）整段隐藏 ----
+    if (!genericSound) {
     SectionTitle(g, (REAL)L.contentX, (REAL)(L.segY - L.titleH + S(4)),
                  st.T(L"效果", L"Effects"), fSec);
 
@@ -849,16 +891,29 @@ inline void DrawSound(Graphics& g, AppState& st) {
     }
 
 
+    }   // end !genericSound（效果 + 数值）
+
     // ---- 底部按钮 ----
     struct Btn { const wchar_t* zh; const wchar_t* en; int action; };
-    std::vector<Btn> btns = {
-        { L"从官方捕获", L"Capture from app", ACT_CAPTURE },
-        { L"保存为预设", L"Save as preset",   ACT_SAVE },
-    };
-    int halfW = (L.contentW - S(10)) / 2;
+    std::vector<Btn> btns;
+    if (genericSound) {
+        btns = {
+            { L"保存为预设", L"Save as preset",   ACT_SAVE },
+            { L"清除均衡",   L"Reset EQ to flat", ACT_CLEAR_EQ },
+            { L"验证 EQ 生效", L"Verify EQ",       ACT_EQ_TEST },
+        };
+    } else {
+        btns = {
+            { L"从官方捕获", L"Capture from app", ACT_CAPTURE },
+            { L"保存为预设", L"Save as preset",   ACT_SAVE },
+        };
+    }
+    const int nBtn = (int)btns.size();
+    const int gapB = S(10);
+    const int bwB = (L.contentW - gapB * (nBtn - 1)) / nBtn;
     for (size_t k = 0; k < btns.size(); k++) {
-        REAL bx = (REAL)(L.contentX + (int)k * (halfW + S(10)));
-        RectF br(bx, (REAL)L.btnY, (REAL)halfW, (REAL)S(m.btnH));
+        REAL bx = (REAL)(L.contentX + (int)k * (bwB + gapB));
+        RectF br(bx, (REAL)L.btnY, (REAL)bwB, (REAL)S(m.btnH));
         bool hov = (st.hoverId == CID_ACTION && st.actionHint == btns[k].action);
         FillRound(g, br, (REAL)8, hov ? t.surfaceHi : t.surface);
         StrokeRound(g, br, (REAL)8, t.border, 1.0f);
@@ -1318,14 +1373,20 @@ inline void DrawDevices(Graphics& g, AppState& st) {
     }
 
     // 窄带提示：16kHz 单声道录音发闷。
+    // ★ 只针对「当前默认录音设备」提示：以前遍历所有 16k 端点，导致默认选了
+    //   NVIDIA Broadcast（48k 输出）或主板 48k 声卡（Realtek）时，仍然一直挂着
+    //   EPOS 耳机麦的 16 kHz 警告，看起来像在说当前设备，自相矛盾。
     // ★ 两种成因要分开说：硬件上限（独占探测也不支持 48k，Windows 里根本没有选项，
     //   不能再叫用户去改）vs 设备支持 48k 只是当前设成了 16k（可以引导去改）。
     bool narrowFix = false, narrowOpt = false;
     if (isCapture) {
         for (const auto& ep : *list) {
-            if (ep.fmt.empty()) continue;
-            if (ep.fmt.find(L"16000 Hz") == std::wstring::npos) continue;
-            if (ep.fmtFixed16) narrowFix = true; else narrowOpt = true;
+            if (ep.id != curId) continue;
+            if (ep.fmt.empty()) break;
+            if (ep.fmt.find(L"16000 Hz") != std::wstring::npos) {
+                if (ep.fmtFixed16) narrowFix = true; else narrowOpt = true;
+            }
+            break;
         }
     }
     // 行循环结束后的 y（含虚拟分组标题）；DevRows 里能算出来
@@ -1458,8 +1519,8 @@ inline void DrawApps(Graphics& g, AppState& st) {
         TextLeft(g, (REAL)L.contentX, (REAL)ry, st.T(L"按应用自动切预设", L"Per-app presets"),
                  MakeF(S(13)), t.text);
         TextLeft(g, (REAL)L.contentX, (REAL)(ry + S(21)),
-                 st.T(L"前台程序匹配到规则时自动应用对应 EQ 预设",
-                      L"Applies the matching EQ preset when a listed app comes to the foreground"),
+                 st.T(L"前台程序匹配时切换 EQ 预设与输出设备，切走后恢复（profiles.txt 支持 | device=）",
+                      L"Switch the matching preset and output device; restore when the app leaves (supports | device=)"),
                  MakeF(S(11)), t.textFaint);
         REAL sw = (REAL)S(48), sh = (REAL)S(26);
         RectF sr((REAL)(L.contentX + L.contentW) - sw, (REAL)(ry + S(3)), sw, sh);
@@ -1598,6 +1659,360 @@ inline void DrawAppPickPopup(Graphics& g, AppState& st) {
     }
 }
 
+// ---------------- Equalizer APO 引导 / 安装浮层（应用内模态卡片） ----------------
+// 设计目标：不要再弹系统 MessageBox —— 原生弹窗既割裂（系统浅色/字体不一致），
+// 也装不下进度条、步骤说明这些真正的引导内容。这里用和主界面同一套主题绘制。
+inline void DrawApoModal(Graphics& g, AppState& st) {
+    if (!st.apoOpen) return;
+    const Metrics& m = M();
+    const int dd = m.dpi;
+    auto S = [dd](int v) { return (REAL)MulDiv(v, dd, 96); };
+    const Theme& t = eui::T();
+
+    // 模态遮罩：压暗整个窗口并吞掉底层交互
+    {
+        SolidBrush scrim(Color(168, 6, 8, 12));
+        g.FillRectangle(&scrim, 0, 0, m.w, m.h);
+    }
+
+    RectF card = ApoModalCard(st);
+    RectF sh(card.X - S(8), card.Y + S(6), card.Width + S(16), card.Height + S(14));
+    FillRound(g, sh, (REAL)S(20), Color(90, 0, 0, 0));
+    FillRound(g, card, (REAL)S(14), t.surfaceHi);
+    StrokeRound(g, card, (REAL)S(14), t.borderHi, 1.2f);
+
+    const bool eqRes = (st.apoMode == APO_MODE_EQTEST_RESULT);
+    const bool failMode = (st.apoMode == APO_MODE_DLFAIL || st.apoMode == APO_MODE_RUNFAIL ||
+                           st.apoMode == APO_MODE_WRITEFAIL ||
+                           (eqRes && st.eqTestVerdict != 1));
+    const wchar_t* title; const wchar_t* tag;
+    switch (st.apoMode) {
+    case APO_MODE_INSTALL:
+        title = st.T(L"安装 Equalizer APO", L"Install Equalizer APO");
+        tag   = st.T(L"通用输出 EQ · 通过官方 Equalizer APO 生效", L"Generic output EQ powered by the official Equalizer APO");
+        break;
+    case APO_MODE_DOWNLOADING:
+        title = st.T(L"正在下载 Equalizer APO", L"Downloading Equalizer APO");
+        tag   = st.T(L"EqualizerAPO-x64-1.4.2.exe · 约 12 MB", L"EqualizerAPO-x64-1.4.2.exe · about 12 MB");
+        break;
+    case APO_MODE_LAUNCHED:
+        title = st.T(L"安装程序已启动", L"Installer launched");
+        tag   = st.T(L"官方 Equalizer APO 安装向导", L"Official Equalizer APO setup");
+        break;
+    case APO_MODE_DLFAIL:
+        title = st.T(L"下载失败", L"Download failed");
+        tag   = st.T(L"未能获取官方安装包", L"Could not fetch the official installer");
+        break;
+    case APO_MODE_RUNFAIL:
+        title = st.T(L"无法启动安装程序", L"Could not start the installer");
+        tag   = st.T(L"安装包已下载到本地", L"The installer has been downloaded");
+        break;
+    case APO_MODE_WRITEFAIL:
+        title = st.T(L"无法写入 Equalizer APO 配置", L"Could not write Equalizer APO config");
+        tag   = st.T(L"已检测到 Equalizer APO", L"Equalizer APO was found");
+        break;
+    case APO_MODE_EQTEST_CONFIRM:
+        title = st.T(L"验证通用输出 EQ", L"Verify generic output EQ");
+        tag   = st.T(L"回环实测：播放测试音并录回，测出真实频响", L"Loopback test: play test tones, record the real output, measure the response");
+        break;
+    case APO_MODE_EQTEST_RUN:
+        title = st.T(L"正在测量 EQ…", L"Measuring EQ...");
+        tag   = st.T(L"播放约 4 秒低音量测试音 · 请勿暂停或切换输出", L"About 4 s of quiet test tones · do not pause or change output");
+        break;
+    case APO_MODE_EQTEST_RESULT:
+        title = st.T(L"EQ 自检结果", L"EQ self-test result");
+        tag   = st.T(L"回环实测频响 vs 设置曲线（相对 1 kHz）", L"Loopback response vs configured curve (relative to 1 kHz)");
+        break;
+    default:
+        title = st.T(L"Equalizer APO", L"Equalizer APO");
+        tag   = L"";
+        break;
+    }
+
+    // ---- 标题区：图标块 + 标题 + 副标题 ----
+    RectF tile(card.X + S(22), card.Y + S(20), S(38), S(38));
+    FillRound(g, tile, (REAL)S(10), failMode ? t.surface : t.accentSoft);
+    StrokeRound(g, tile, (REAL)S(10), failMode ? t.borderHi : t.accent, 1.0f);
+    {
+        REAL isz = S(20);
+        DrawIcon(g, RectF(tile.X + (tile.Width - isz) / 2, tile.Y + (tile.Height - isz) / 2, isz, isz),
+                 failMode ? ICON_EQ : ICON_EQ, failMode ? t.warn : t.accent);
+    }
+    TextLeft(g, card.X + S(72), card.Y + S(19), title, MakeF(S(15), true), t.text);
+    TextLeft(g, card.X + S(72), card.Y + S(43), tag, MakeF(S(11)), t.textFaint);
+
+    // 自动换行段落
+    auto para = [&](const std::wstring& s, REAL x, REAL y, REAL w, REAL h, const Font& f, const Color& c) {
+        if (s.empty()) return;
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentNear);
+        sf.SetLineAlignment(StringAlignmentNear);
+        sf.SetTrimming(StringTrimmingNone);
+        SolidBrush b(c);
+        g.DrawString(s.c_str(), -1, &f, RectF(x, y, w, h), &sf, &b);
+    };
+
+    const REAL bx = card.X + S(24);
+    const REAL bw = card.Width - S(48);
+    const REAL bodyTop = card.Y + S(78);
+
+    if (st.apoMode == APO_MODE_INSTALL) {
+        para(st.T(L"本程序不包含音频驱动，只把你的 9 段 EQ 曲线桥接给 Equalizer APO（免费开源，官方 1.4.2 x64，约 12 MB）。",
+                  L"This app ships no audio driver. It only bridges your 9-band EQ curve into Equalizer APO "
+                  L"(free, open source, official 1.4.2 x64, about 12 MB)."),
+             bx, bodyTop, bw, S(46), MakeF(S(12)), t.text);
+
+        // 四步流程 pill
+        const wchar_t* steps[4] = {
+            st.T(L"1  下载安装", L"1  Install"),
+            st.T(L"2  勾选设备", L"2  Pick device"),
+            st.T(L"3  重启电脑", L"3  Reboot"),
+            st.T(L"4  打开开关", L"4  Enable"),
+        };
+        REAL gap = S(8);
+        REAL pw = (bw - gap * 3) / 4;
+        for (int i = 0; i < 4; i++) {
+            RectF pr(bx + (REAL)i * (pw + gap), card.Y + S(132), pw, S(32));
+            FillRound(g, pr, (REAL)S(8), t.surface);
+            StrokeRound(g, pr, (REAL)S(8), t.border, 1.0f);
+            TextCenter(g, pr, steps[i], MakeF(S(11)), i == 0 ? t.accent : t.textDim);
+        }
+
+        para(st.T(L"装好后在 Configurator / Device Selector 里勾选输出设备（例如 Speakers (Realtek(R) Audio)），重启电脑，再回来打开这个开关。",
+                  L"After installing, tick your output device (e.g. Speakers (Realtek(R) Audio)) in "
+                  L"Configurator / Device Selector, reboot Windows, then come back and turn this switch on."),
+             bx, card.Y + S(178), bw, S(72), MakeF(S(11)), t.textDim);
+
+        TextLeft(g, bx, card.Y + S(254), st.T(L"官方来源：SourceForge · equalizerapo 1.4.2 · x64",
+                                              L"Official source: SourceForge · equalizerapo 1.4.2 · x64"),
+                 MakeF(S(11)), t.textFaint);
+    } else if (st.apoMode == APO_MODE_DOWNLOADING) {
+        para(st.T(L"正在从官方 SourceForge 下载安装包…", L"Downloading the installer from the official SourceForge page..."),
+             bx, bodyTop, bw, S(24), MakeF(S(12)), t.text);
+
+        // 进度条
+        RectF track(bx, card.Y + S(112), bw, S(10));
+        FillRound(g, track, (REAL)S(5), t.surface);
+        StrokeRound(g, track, (REAL)S(5), t.border, 1.0f);
+        float pg = st.apoProgress;
+        if (pg >= 0.0f) {
+            if (pg > 1.0f) pg = 1.0f;
+            REAL fw = bw * (REAL)pg;
+            if (fw > S(10)) {
+                RectF fill(track.X, track.Y, fw, track.Height);
+                FillRound(g, fill, (REAL)S(5), t.accent);
+            }
+        } else {
+            // 不确定阶段：一小段滑块来回流动
+            DWORD el = ::GetTickCount() - st.apoDlStartTick;
+            float ph = (float)(el % 1400) / 1400.0f;
+            REAL fw = S(110);
+            REAL fx = track.X + (track.Width - fw) * (REAL)ph;
+            RectF fill(fx, track.Y, fw, track.Height);
+            FillRound(g, fill, (REAL)S(5), t.accent);
+        }
+        // 百分比 / 状态文字
+        {
+            wchar_t pb[64];
+            if (pg >= 0.0f) swprintf(pb, 64, L"%.0f%%", pg * 100.0f);
+            else wcscpy(pb, st.T(L"连接中…", L"Connecting..."));
+            TextRightVC(g, RectF(bx, card.Y + S(128), bw, S(20)), pb, MakeF(S(11), true), t.accent, S(2));
+        }
+        para(st.T(L"下载完成后会自动启动安装程序（Windows 会请求管理员权限）。安装时记得勾选输出设备并重启电脑。",
+                  L"When the download finishes the installer starts automatically (Windows will ask for admin rights). "
+                  L"Remember to tick your output device and reboot."),
+             bx, card.Y + S(154), bw, S(46), MakeF(S(11)), t.textDim);
+    } else if (st.apoMode == APO_MODE_LAUNCHED) {
+        para(st.T(L"官方安装程序已启动，请在 Windows 的 UAC 提示里点「是」。",
+                  L"The official installer has been launched. Allow it in the Windows UAC prompt."),
+             bx, bodyTop, bw, S(42), MakeF(S(12)), t.text);
+        const wchar_t* lines[3] = {
+            st.T(L"在 Configurator / Device Selector 里勾选输出设备，例如 Speakers (Realtek(R) Audio)",
+                 L"Tick your output device in Configurator / Device Selector, e.g. Speakers (Realtek(R) Audio)"),
+            st.T(L"完成安装并重启电脑", L"Finish the install and reboot Windows"),
+            st.T(L"回到本程序，在设置页重新打开「通用输出 EQ」开关",
+                 L"Come back to Settings and turn on \"Generic output EQ\" again"),
+        };
+        for (int i = 0; i < 3; i++) {
+            REAL ry = card.Y + S(124) + (REAL)i * S(42);
+            RectF nb(bx, ry + S(4), S(22), S(22));
+            FillRound(g, nb, (REAL)S(11), t.accentSoft);
+            StrokeRound(g, nb, (REAL)S(11), t.accent, 1.0f);
+            TextCenter(g, nb, std::to_wstring(i + 1).c_str(), MakeF(S(11), true), t.accent);
+            para(lines[i], bx + S(32), ry, bw - S(32), S(40), MakeF(S(12)), t.textDim);
+        }
+    } else if (st.apoMode == APO_MODE_DLFAIL) {
+        std::wstring msg = st.T(L"未能下载官方安装包：", L"Could not download the installer: ");
+        msg += st.apoMsg;
+        para(msg, bx, bodyTop, bw, S(52), MakeF(S(12)), t.text);
+        para(st.T(L"可以点击「重试」，或打开官方下载页手动下载 EqualizerAPO-x64-1.4.2.exe 后运行安装。",
+                  L"Click Retry, or open the official download page and run EqualizerAPO-x64-1.4.2.exe manually."),
+             bx, card.Y + S(138), bw, S(60), MakeF(S(11)), t.textDim);
+    } else if (st.apoMode == APO_MODE_RUNFAIL) {
+        std::wstring msg = st.T(L"安装包已下载，但未能自动启动：", L"The installer was downloaded but could not be started: ");
+        msg += L"\n";
+        msg += st.apoMsg;
+        para(msg, bx, bodyTop, bw, S(120), MakeF(S(12)), t.text);
+        para(st.T(L"请手动找到该文件，右键「以管理员身份运行」。",
+                  L"Find the file and run it as administrator (right-click → Run as administrator)."),
+             bx, card.Y + S(204), bw, S(42), MakeF(S(11)), t.textDim);
+    } else if (st.apoMode == APO_MODE_EQTEST_CONFIRM) {
+        if (!st.apoMsg.empty()) {
+            para(st.T(L"检测到以下应用正在播放声音：", L"These apps are currently playing audio:"),
+                 bx, card.Y + S(76), bw, S(22), MakeF(S(12)), t.text);
+            para(st.apoMsg, bx, card.Y + S(98), bw, S(22), MakeF(S(12), true), t.warn);
+        }
+        para(st.T(L"测试会播放约 4 秒、9 个频点的低音量测试音，同时用系统回环把实际输出录回来测量。请先暂停上面的应用，再点「开始检测」。",
+                  L"The test plays about 4 s of quiet test tones (9 bands) and records them back through system loopback. "
+                  L"Pause those apps first, then click Start test."),
+             bx, card.Y + S(124), bw, S(48), MakeF(S(11)), t.textDim);
+        para(st.T(L"提示：音乐软件用正常的共享输出不会被覆盖；只有「WASAPI 独占」这类直通模式才会绕过系统 EQ。",
+                  L"Note: shared-mode players never override the system EQ; only WASAPI exclusive output bypasses it."),
+             bx, card.Y + S(176), bw, S(32), MakeF(S(10)), t.textFaint);
+    } else if (st.apoMode == APO_MODE_EQTEST_RUN) {
+        para(st.T(L"正在播放测试音并用回环采集实际输出…", L"Playing test tones and capturing the real output through loopback..."),
+             bx, bodyTop, bw, S(24), MakeF(S(12)), t.text);
+        RectF track(bx, card.Y + S(112), bw, S(10));
+        FillRound(g, track, (REAL)S(5), t.surface);
+        StrokeRound(g, track, (REAL)S(5), t.border, 1.0f);
+        float pg = st.apoProgress;
+        if (pg >= 0.0f) {
+            if (pg > 1.0f) pg = 1.0f;
+            REAL fw = bw * (REAL)pg;
+            if (fw > S(10)) {
+                RectF fill(track.X, track.Y, fw, track.Height);
+                FillRound(g, fill, (REAL)S(5), t.accent);
+            }
+        } else {
+            DWORD el = ::GetTickCount() - st.apoDlStartTick;
+            float ph = (float)(el % 1400) / 1400.0f;
+            REAL fw = S(110);
+            REAL fx = track.X + (track.Width - fw) * (REAL)ph;
+            RectF fill(fx, track.Y, fw, track.Height);
+            FillRound(g, fill, (REAL)S(5), t.accent);
+        }
+        {
+            wchar_t pb[64];
+            if (pg >= 0.0f) swprintf(pb, 64, L"%d%%", (int)(pg * 100.0f + 0.5f));
+            else wcscpy(pb, st.T(L"准备中…", L"Preparing..."));
+            TextRightVC(g, RectF(bx, card.Y + S(128), bw, S(20)), pb, MakeF(S(11), true), t.accent, S(2));
+        }
+        para(st.T(L"共 9 个频段（32 Hz – 8 kHz），约 4 秒。测试期间请勿暂停或切换输出。现在隐藏浮层也可以，完成后会自动弹出结果。",
+                  L"9 bands (32 Hz – 8 kHz), about 4 s. Do not pause or change output during the test. "
+                  L"You can hide this card; the result pops up when done."),
+             bx, card.Y + S(154), bw, S(40), MakeF(S(11)), t.textDim);
+    } else if (st.apoMode == APO_MODE_EQTEST_RESULT) {
+        const int v = st.eqTestVerdict;
+        std::wstring vt, vsub;
+        Color vfg, vbg;
+        switch (v) {
+        case 1:
+            vt = st.T(L"已生效", L"Active");
+            vsub = st.T(L"实测曲线与设置曲线吻合", L"Measured curve matches the configured curve");
+            vfg = t.success; vbg = Color(255, 0x1C, 0x35, 0x2A); break;
+        case 2:
+            vt = st.T(L"未生效", L"Not active");
+            vsub = st.T(L"实测接近平直，与设置不一致", L"Measured is near flat and does not match the settings");
+            vfg = t.danger; vbg = t.dangerSoft; break;
+        case 4:
+            vt = st.T(L"曲线太平直，无法判断", L"Curve too flat to tell");
+            vsub = st.T(L"各频段设置都接近 0 dB；请先把某个频段拉高或拉低再测", L"All bands are near 0 dB; boost or cut a band first, then test again");
+            vfg = t.warn; vbg = Color(255, 0x3A, 0x2C, 0x1E); break;
+        default:
+            vt = st.T(L"未完成", L"Inconclusive");
+            vsub = st.eqTestMsg.empty() ? st.T(L"未能完成测量", L"Measurement could not be completed") : st.eqTestMsg;
+            vfg = t.warn; vbg = Color(255, 0x3A, 0x2C, 0x1E); break;
+        }
+        if (v == 1 || v == 2) {
+            wchar_t nb[64];
+            swprintf(nb, 64, st.T(L"最大偏差 %.2f dB", L"max deviation %.2f dB"), st.eqTestDevMax);
+            vsub += L" · "; vsub += nb;
+        }
+        {
+            RectF banner(bx, card.Y + S(76), bw, S(54));
+            FillRound(g, banner, (REAL)S(10), vbg);
+            TextLeft(g, banner.X + S(14), banner.Y + S(7), vt.c_str(), MakeF(S(14), true), vfg);
+            para(vsub, banner.X + S(14), banner.Y + S(29), banner.Width - S(28), S(22), MakeF(S(11)), t.textDim);
+        }
+        if (v == 1 || v == 2) {
+            // 表头
+            const REAL cx[4] = { bx, bx + S(110), bx + S(220), bx + S(330) };
+            const wchar_t* hd[4] = {
+                st.T(L"频段", L"Band"), st.T(L"设置", L"Set"),
+                st.T(L"实测", L"Measured"), st.T(L"偏差", L"Δ") };
+            for (int k = 0; k < 4; k++)
+                TextLeft(g, cx[k], card.Y + S(140), hd[k], MakeF(S(10), true), t.textFaint);
+            static const wchar_t* kBand[9] = { L"32 Hz", L"64 Hz", L"125 Hz", L"250 Hz", L"500 Hz",
+                                               L"1 kHz", L"2 kHz", L"4 kHz", L"8 kHz" };
+            for (int i = 0; i < 9; i++) {
+                REAL ry = card.Y + S(162 + i * 25);
+                if (i % 2 == 0) {
+                    RectF stripe(bx - S(6), ry - S(3), bw + S(12), S(24));
+                    FillRound(g, stripe, (REAL)S(6), Color(255, 0x24, 0x29, 0x31));
+                }
+                wchar_t e1[32], m1[32], d1[32];
+                swprintf(e1, 32, L"%+.1f dB", st.eqTestExp[i]);
+                swprintf(m1, 32, L"%+.1f dB", st.eqTestMeas[i]);
+                swprintf(d1, 32, L"%+.2f dB", st.eqTestMeas[i] - st.eqTestExp[i]);
+                float dev = st.eqTestMeas[i] - st.eqTestExp[i];
+                if (dev < 0) dev = -dev;
+                Color dc = (v == 2 && dev > 1.5f) ? t.danger : (dev > 0.8f ? t.warn : t.textDim);
+                TextLeft(g, cx[0], ry, kBand[i], MakeF(S(11)), t.text);
+                TextLeft(g, cx[1], ry, e1, MakeF(S(11)), t.textDim);
+                TextLeft(g, cx[2], ry, m1, MakeF(S(11), true), t.text);
+                TextLeft(g, cx[3], ry, d1, MakeF(S(11), true), dc);
+            }
+            para(st.T(L"实测信号来自系统回环（APO 处理之后的实际输出）；±0.5 dB 内的差异属于测量误差。",
+                      L"Measured through system loopback (the actual output after APO processing); differences within ±0.5 dB are measurement error."),
+                 bx, card.Y + S(394), bw, S(36), MakeF(S(10)), t.textFaint);
+        } else {
+            para(st.eqTestMsg, bx, card.Y + S(146), bw, S(70), MakeF(S(12)), t.textDim);
+            para(st.T(L"提示：确认设置页「通用输出 EQ（Equalizer APO）」已开启、默认输出正是勾选过的那台设备，且该设备在 Equalizer APO Configurator 里已勾选。",
+                      L"Tips: make sure Generic output EQ is enabled, the default output is the device you ticked in the Equalizer APO Configurator, and that device is ticked there."),
+                 bx, card.Y + S(232), bw, S(70), MakeF(S(11)), t.textFaint);
+        }
+    } else { // WRITEFAIL
+        std::wstring msg = st.T(L"已检测到 Equalizer APO，但启用桥接失败：", L"Equalizer APO was found, but enabling the bridge failed: ");
+        msg += st.apoMsg;
+        para(msg, bx, bodyTop, bw, S(56), MakeF(S(12)), t.text);
+        para(st.T(L"请确认 config 目录可写，或右键以管理员身份运行本程序一次后再打开此开关。",
+                  L"Make sure the config folder is writable, or run this app once as administrator and turn the switch on again."),
+             bx, card.Y + S(150), bw, S(56), MakeF(S(11)), t.textDim);
+    }
+
+    // ---- 底部按钮 ----
+    RectF br[3]; int ids[3];
+    int n = ApoBtnRects(st, br, ids);
+    for (int k = 0; k < n; k++) {
+        int id = ids[k];
+        bool hov = (st.hoverId == CID_APO_BTN && st.hoverIndex == id);
+        bool primary = (id == APO_B_INSTALL || id == APO_B_RETRY || id == APO_B_OK ||
+                        id == APO_B_TEST_START || id == APO_B_TEST_AGAIN);
+        const wchar_t* label = L"";
+        switch (id) {
+        case APO_B_INSTALL:    label = st.T(L"下载并安装", L"Download & install"); break;
+        case APO_B_OPENPAGE:   label = st.T(L"打开下载页", L"Open download page"); break;
+        case APO_B_CANCEL:     label = st.T(L"取消", L"Cancel"); break;
+        case APO_B_HIDE:       label = st.T(L"隐藏", L"Hide"); break;
+        case APO_B_OK:         label = st.T(L"知道了", L"Got it"); break;
+        case APO_B_RETRY:      label = st.T(L"重试", L"Retry"); break;
+        case APO_B_OPENFOLDER: label = st.T(L"打开所在文件夹", L"Open folder"); break;
+        case APO_B_OPENCFG:    label = st.T(L"打开配置目录", L"Open config folder"); break;
+        case APO_B_TEST_START: label = st.T(L"开始检测", L"Start test"); break;
+        case APO_B_TEST_AGAIN: label = st.T(L"重新检测", L"Run again"); break;
+        }
+        if (primary) {
+            Color bgc = hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent;
+            FillRound(g, br[k], (REAL)S(8), bgc);
+            TextCenter(g, br[k], label, MakeF(S(12), true), Color(255, 255, 255, 255));
+        } else {
+            FillRound(g, br[k], (REAL)S(8), hov ? t.surface : Color(255, 0x24, 0x29, 0x31));
+            StrokeRound(g, br[k], (REAL)S(8), hov ? t.borderHi : t.border, 1.0f);
+            TextCenter(g, br[k], label, MakeF(S(12)), hov ? t.text : t.textDim);
+        }
+    }
+}
+
 // ---------------- 设置页 ----------------
 inline void DrawSettings(Graphics& g, AppState& st) {
     const Metrics& m = M();
@@ -1615,7 +2030,7 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         const wchar_t* hzh; const wchar_t* hen;
         bool val;
     };
-    Row rows[10] = {
+    Row rows[11] = {
         { L"开机自动启动", L"Launch at sign-in",
           L"登录 Windows 后自动在托盘运行", L"Start silently in the tray after you sign in",
           st.setAutostart },
@@ -1649,13 +2064,18 @@ inline void DrawSettings(Graphics& g, AppState& st) {
           L"耳机在线时把默认录音切到耳机麦；手动选了 NVIDIA Broadcast 等虚拟麦后自动切换会让步",
           L"Use the headset mic as default input while it is on; a manually selected virtual mic (NVIDIA Broadcast) is left alone",
           st.setRecAuto },
+        { L"通用输出 EQ（Equalizer APO）", L"Generic output EQ (Equalizer APO)",
+          L"把当前 9 段 EQ 曲线经 Equalizer APO 应用到 Realtek 等非 EPOS 输出；需已安装 Equalizer APO",
+          L"Apply the 9-band sound EQ to non-EPOS outputs (Realtek etc.) through Equalizer APO; requires Equalizer APO",
+          st.setApoEq },
     };
 
-    bool values[10] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
+    bool values[11] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
                         st.setAutoRestore, st.setBattAlert, st.setAppPreset,
-                        st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop, st.setRecAuto };
+                        st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop, st.setRecAuto,
+                        st.setApoEq };
 
-    for (int k = 0; k < L.setN && k < 10; k++) {
+    for (int k = 0; k < L.setN && k < 11; k++) {
         int ry = L.setY + k * L.setRowH;
         bool hov = (st.hoverId == CID_ACTION && st.actionHint == ACT_SET_TOGGLE &&
                     st.hoverIndex == k);
@@ -1884,6 +2304,7 @@ inline void DrawAll(Graphics& g, AppState& st) {
     // 浮层最后画（要盖在导航栏和内容区之上）
     DrawLangPopup(g, st);
     DrawAppPickPopup(g, st);
+    DrawApoModal(g, st);   // 模态卡片：置于所有浮层与页面之上
 }
 
 }  // namespace eui2

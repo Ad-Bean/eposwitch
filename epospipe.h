@@ -63,16 +63,22 @@ public:
         }
 
         m_stop = false;
+        m_abort = false;
+        m_rx.clear();
         m_thread = std::thread([this] { ReaderLoop(); });
         return true;
     }
 
     void Stop() {
         m_stop = true;
+        m_abort = true;
         if (m_thread.joinable()) m_thread.join();
         if (m_agent != INVALID_HANDLE_VALUE) { ::CloseHandle(m_agent); m_agent = INVALID_HANDLE_VALUE; }
         if (m_ui != INVALID_HANDLE_VALUE)    { ::CloseHandle(m_ui);    m_ui = INVALID_HANDLE_VALUE; }
     }
+
+    // 让所有正在等待响应的 Request() 立刻返回（退出时先调它，避免 join 卡 9 秒）
+    void CancelPending() { m_abort = true; }
 
     bool Ready() const { return m_agent != INVALID_HANDLE_VALUE; }
 
@@ -84,14 +90,21 @@ public:
     //   传 nullptr 表示"取队列里第一条"（用于 rt=2 这类响应内容不确定的请求）。
     bool Request(const std::string& json, std::string* resp = nullptr, int timeoutMs = 3000,
                  const char* expectResp = nullptr) {
-        if (m_agent == INVALID_HANDLE_VALUE) return false;
-        DWORD written = 0;
-        if (!::WriteFile(m_agent, json.data(), (DWORD)json.size(), &written, nullptr) || !written)
-            return false;
+        if (m_abort || m_stop || m_agent == INVALID_HANDLE_VALUE) return false;
+        {
+            // ★ 同一句柄会被 UI 线程（下发 APO/侧音）和后台轮询线程同时写，
+            //   必须串行化，否则两个 JSON 可能在字节管道里交错。
+            std::lock_guard<std::mutex> wg(m_wmu);
+            if (m_abort || m_stop || m_agent == INVALID_HANDLE_VALUE) return false;
+            DWORD written = 0;
+            if (!::WriteFile(m_agent, json.data(), (DWORD)json.size(), &written, nullptr) || !written)
+                return false;
+        }
         if (!resp) return true;
 
         const DWORD deadline = ::GetTickCount() + (DWORD)timeoutMs;
         while (::GetTickCount() < deadline) {
+            if (m_abort || m_stop) return false;
             // ★ 锁只包住"查队列"这一步，绝不能在持锁期间 Sleep。
             //   之前的写法把 Sleep(60) 放在 lock_guard 作用域内，等于后台线程
             //   几乎 100% 时间占着 m_mu；UI 线程调 HeadsetPresent() 抢锁会被饿死，
@@ -315,6 +328,101 @@ private:
         return s + "]";
     }
 
+    // 处理一条完整 JSON 响应（入队前先更新状态，避免调用方读到旧快照）
+    void ProcessMessage(const std::string& msg) {
+        if (msg.find("\"messageType\":\"22\"") != std::string::npos) {
+            int v = ExtractInt(msg, "value");
+            if (v >= 0) m_battery = v;
+        }
+        // 完整设备列表（requestType=1 / 9 的响应）
+        if (msg.find("\"DeviceList\"") != std::string::npos) {
+            auto list = eposdev::ParseDeviceList(msg);
+            if (!list.empty()) {
+                bool hs = false, dg = false;
+                for (const auto& d : list) {
+                    if (d.deviceType == 3) hs = true;
+                    if (d.deviceType == 5) dg = true;
+                }
+                // ★ 防抖：耳机刚还在、这份快照却没有耳机 → 大概率是服务在耳机
+                //   连接/切换过程中的瞬时快照（实测会在 6 秒轮询里来回翻转，
+                //   表现为左侧导航页鬼畜闪烁）。10 秒内的"降级快照"直接丢弃。
+                const DWORD now = ::GetTickCount();
+                if (!hs && m_headsetPresent.load() &&
+                    (now - m_lastHeadsetTick) < 10000) {
+                    // 丢弃这份快照，保留上一份（含耳机）
+                } else {
+                    if (hs) m_lastHeadsetTick = now;
+                    m_headsetPresent = hs;
+                    m_donglePresent  = dg;
+                    std::lock_guard<std::mutex> g(m_mu);
+                    m_devices = list;
+                }
+            }
+        }
+        // ★ 记下未见过的 messageType：智能按钮之类的事件如果走管道，
+        //   会以新 messageType 出现（只记一次，避免刷屏）。
+        {
+            size_t p = msg.find("\"messageType\":\"");
+            if (p != std::string::npos) {
+                int mt = atoi(msg.c_str() + p + 15);
+                if (mt > 0 && !m_seenTypes.test(mt % 64)) {
+                    m_seenTypes.set(mt % 64);
+                    extern void PipeNewTypeLog(int);
+                    PipeNewTypeLog(mt);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> g(m_mu);
+            if (m_queue.size() > 64) m_queue.pop_front();
+            m_queue.push_back(msg);
+        }
+    }
+
+    // ★ 字节流分帧：服务端一次 Write 可能被拆成多次 Read，也可能两次响应合并到
+    //   一次 Read。按 JSON 括号配对（跳过字符串/转义）切出完整消息再处理；
+    //   以前把一次 ReadFile 的 n 字节当成一条消息，分包/粘包时 DeviceList/电量
+    //   会解析失败或丢失。
+    void DrainRx() {
+        size_t pos = 0;
+        while (pos < m_rx.size()) {
+            while (pos < m_rx.size() && (unsigned char)m_rx[pos] <= ' ') pos++;
+            if (pos >= m_rx.size()) break;
+            if (m_rx[pos] != '[' && m_rx[pos] != '{') {
+                size_t nb = m_rx.find_first_of("[{", pos);
+                if (nb == std::string::npos) { pos = m_rx.size(); break; }
+                pos = nb;
+            }
+            int depth = 0;
+            bool inStr = false, esc = false;
+            size_t end = std::string::npos;
+            for (size_t i = pos; i < m_rx.size(); i++) {
+                char c = m_rx[i];
+                if (inStr) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '[' || c == '{') depth++;
+                    else if (c == ']' || c == '}') {
+                        depth--;
+                        if (depth <= 0) { end = i; break; }
+                    }
+                }
+            }
+            if (end == std::string::npos) {
+                if (m_rx.size() - pos > (4u << 20)) pos = m_rx.size();  // 异常数据上限
+                break;
+            }
+            std::string msg = m_rx.substr(pos, end - pos + 1);
+            ProcessMessage(msg);
+            pos = end + 1;
+        }
+        if (pos > 0) m_rx.erase(0, pos);
+        if (m_rx.size() > (8u << 20)) m_rx.clear();
+    }
+
     void ReaderLoop() {
         // 服务每次写响应都会新建一个客户端连接，所以要循环 accept
         std::vector<char> buf(65536);
@@ -323,9 +431,32 @@ private:
         ov.hEvent = evt;
 
         while (!m_stop) {
-            BOOL cn = ::ConnectNamedPipe(m_ui, nullptr);
-            if (!cn && ::GetLastError() != ERROR_PIPE_CONNECTED) {
-                ::Sleep(120);
+            ::ResetEvent(evt);
+            BOOL cn = ::ConnectNamedPipe(m_ui, &ov);
+            DWORD err = cn ? ERROR_SUCCESS : ::GetLastError();
+            if (!cn && err == ERROR_IO_PENDING) {
+                // 可中断等待：退出时 100ms 内退出，不会卡死在 ConnectNamedPipe
+                DWORD dummy = 0;
+                bool connected = false;
+                while (!m_stop) {
+                    if (::WaitForSingleObject(evt, 100) == WAIT_OBJECT_0) {
+                        connected = ::GetOverlappedResult(m_ui, &ov, &dummy, FALSE) != FALSE;
+                        break;
+                    }
+                }
+                if (!connected) {
+                    if (m_stop) {
+                        ::CancelIoEx(m_ui, &ov);
+                        ::GetOverlappedResult(m_ui, &ov, &dummy, TRUE);
+                        break;
+                    }
+                    ::CancelIoEx(m_ui, &ov);
+                    ::GetOverlappedResult(m_ui, &ov, &dummy, TRUE);
+                    ::Sleep(60);
+                    continue;
+                }
+            } else if (!cn && err != ERROR_PIPE_CONNECTED) {
+                ::Sleep(100);
                 continue;
             }
             // 已建立连接，读到断开为止
@@ -333,72 +464,29 @@ private:
                 ::ResetEvent(evt);
                 DWORD n = 0;
                 BOOL ok = ::ReadFile(m_ui, buf.data(), (DWORD)buf.size(), &n, &ov);
+                DWORD err2 = ok ? 0 : ::GetLastError();
+                if (!ok && err2 == ERROR_IO_PENDING) {
+                    bool done = false;
+                    while (!m_stop) {
+                        if (::WaitForSingleObject(evt, 100) == WAIT_OBJECT_0) { done = true; break; }
+                    }
+                    if (!done) {
+                        DWORD d = 0;
+                        ::CancelIoEx(m_ui, &ov);        // 必须等取消完成再复用 buf/ov
+                        ::GetOverlappedResult(m_ui, &ov, &d, TRUE);
+                        break;
+                    }
+                    ok = ::GetOverlappedResult(m_ui, &ov, &n, FALSE);
+                    err2 = ok ? 0 : ::GetLastError();
+                }
                 if (!ok) {
-                    DWORD err = ::GetLastError();
-                    if (err == ERROR_IO_PENDING) {
-                        if (::WaitForSingleObject(evt, 200) == WAIT_TIMEOUT) {
-                            ::CancelIoEx(m_ui, &ov);
-                            continue;
-                        }
-                        ok = ::GetOverlappedResult(m_ui, &ov, &n, TRUE);
-                    }
-                    if (!ok) {
-                        if (::GetLastError() == ERROR_BROKEN_PIPE) break;
-                        ::Sleep(60);
-                        continue;
-                    }
+                    if (err2 == ERROR_BROKEN_PIPE || err2 == ERROR_PIPE_NOT_CONNECTED || m_stop) break;
+                    ::Sleep(40);
+                    continue;
                 }
-                if (!n) continue;
-                std::string msg(buf.data(), n);
-                // ★ 顺序很重要：先解析出状态，再入队。
-                //   反过来的话，Request() 从队列取到消息就返回，
-                //   而 m_devices 可能还没更新 → 调用方读到空列表（竞态）。
-                if (msg.find("\"messageType\":\"22\"") != std::string::npos) {
-                    int v = ExtractInt(msg, "value");
-                    if (v >= 0) m_battery = v;
-                }
-                // 完整设备列表（requestType=1 / 9 的响应）
-                if (msg.find("\"DeviceList\"") != std::string::npos) {
-                    auto list = eposdev::ParseDeviceList(msg);
-                    if (!list.empty()) {
-                        bool hs = false, dg = false;
-                        for (const auto& d : list) {
-                            if (d.deviceType == 3) hs = true;
-                            if (d.deviceType == 5) dg = true;
-                        }
-                        // ★ 防抖：耳机刚还在、这份快照却没有耳机 → 大概率是服务在耳机
-                        //   连接/切换过程中的瞬时快照（实测会在 6 秒轮询里来回翻转，
-                        //   表现为左侧导航页鬼畜闪烁）。10 秒内的"降级快照"直接丢弃。
-                        const DWORD now = ::GetTickCount();
-                        if (!hs && m_headsetPresent.load() &&
-                            (now - m_lastHeadsetTick) < 10000) {
-                            // 丢弃这份快照，保留上一份（含耳机）
-                        } else {
-                            if (hs) m_lastHeadsetTick = now;
-                            m_headsetPresent = hs;
-                            m_donglePresent  = dg;
-                            std::lock_guard<std::mutex> g(m_mu);
-                            m_devices = list;
-                        }
-                    }
-                }
-                // ★ 记下未见过的 messageType：智能按钮之类的事件如果走管道，
-                //   会以新 messageType 出现（只记一次，避免刷屏）。
-                {
-                    size_t p = msg.find("\"messageType\":\"");
-                    if (p != std::string::npos) {
-                        int mt = atoi(msg.c_str() + p + 15);
-                        if (mt > 0 && !m_seenTypes.test(mt % 64)) {
-                            m_seenTypes.set(mt % 64);
-                            extern void PipeNewTypeLog(int);
-                            PipeNewTypeLog(mt);
-                        }
-                    }
-                }
-                {
-                    std::lock_guard<std::mutex> g(m_mu);
-                    if (m_queue.size() > 32) m_queue.pop_front();
-                    m_queue.push_back(msg);
+                if (n) {
+                    m_rx.append(buf.data(), n);
+                    DrainRx();
                 }
             }
             ::DisconnectNamedPipe(m_ui);
@@ -410,12 +498,15 @@ private:
     HANDLE m_agent = INVALID_HANDLE_VALUE;
     std::thread m_thread;
     mutable std::mutex m_mu;
+    std::mutex m_wmu;                  // 串行化对 m_agent 的 WriteFile
+    std::string m_rx;                  // 字节流重组缓冲
     std::deque<std::string> m_queue;
     std::vector<eposdev::DeviceInfo> m_devices;
     std::atomic<int> m_battery{-1};
     std::atomic<bool> m_headsetPresent{false};
     std::atomic<bool> m_donglePresent{false};
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_abort{false};  // Request() 等待中止（退出用）
     DWORD m_lastHeadsetTick = 0;      // 最近一次"含耳机"的设备列表时间（防抖用）
     std::bitset<64> m_seenTypes;      // 已见过的 messageType（避免重复打日志）
 };

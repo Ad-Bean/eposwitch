@@ -257,6 +257,7 @@ inline const UINT WM_VOLOSD_MSG = WM_APP + 3;
 
 class VolNotify : public IAudioEndpointVolumeCallback {
  public:
+  virtual ~VolNotify() = default;
   LONG ref = 1;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
