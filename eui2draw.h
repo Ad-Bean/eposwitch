@@ -1317,29 +1317,44 @@ inline void DrawDevices(Graphics& g, AppState& st) {
         visibleIdx++;
     }
 
-    // 窄带提示：16kHz 单声道通常是"语音通话"模式，录出来会明显发闷
-    bool narrow = false;
-    for (const auto& ep : *list) {
-        if (ep.fmt.empty()) continue;
-        if (ep.fmt.find(L"16000 Hz") != std::wstring::npos) narrow = true;
+    // 窄带提示：16kHz 单声道录音发闷。
+    // ★ 两种成因要分开说：硬件上限（独占探测也不支持 48k，Windows 里根本没有选项，
+    //   不能再叫用户去改）vs 设备支持 48k 只是当前设成了 16k（可以引导去改）。
+    bool narrowFix = false, narrowOpt = false;
+    if (isCapture) {
+        for (const auto& ep : *list) {
+            if (ep.fmt.empty()) continue;
+            if (ep.fmt.find(L"16000 Hz") == std::wstring::npos) continue;
+            if (ep.fmtFixed16) narrowFix = true; else narrowOpt = true;
+        }
     }
     // 行循环结束后的 y（含虚拟分组标题）；DevRows 里能算出来
     int y = L.devListY;
     if (!dr.idx.empty()) {
         y = (int)dr.row.back().Y + (int)dr.row.back().Height + S(6);
     }
-    if (narrow) {
-        RectF nb((REAL)L.contentX, (REAL)(y + S(2)), (REAL)L.contentW, (REAL)S(30));
+    if (narrowFix || narrowOpt) {
+        RectF nb((REAL)L.contentX, (REAL)(y + S(2)), (REAL)L.contentW, (REAL)S(46));
         FillRound(g, nb, (REAL)8, t.surface);
-        RectF bar(nb.X, nb.Y + (REAL)S(6), (REAL)3, nb.Height - (REAL)S(12));
+        RectF bar(nb.X, nb.Y + (REAL)S(8), 3, nb.Height - (REAL)S(16));
         FillRound(g, bar, (REAL)1.5f, t.warn);
-        TextLeft(g, nb.X + (REAL)S(12), nb.Y + (REAL)S(7),
-                 st.T(L"检测到 16 kHz 单声道设备：这是「语音通话」模式，录音会明显发闷。"
-                      L"可在 Windows 声音设置里改用 48 kHz 立体声。",
-                      L"A 16 kHz mono device was found — that is voice-call mode and sounds muffled. "
-                      L"Switch it to 48 kHz stereo in Windows sound settings."),
-                 MakeF(S(11)), t.warn);
-        y += S(36);
+        const wchar_t* l1; const wchar_t* l2; const wchar_t* l3; const wchar_t* l4;
+        if (narrowFix) {
+            l1 = L"此麦克风硬件仅支持 16 kHz 单声道（Windows 里改不了），录音会偏闷。";
+            l2 = L"可用麦克风 EQ / 语音增强补偿；要明显更清晰需改用 48 kHz 独立麦克风。";
+            l3 = L"This mic only supports 16 kHz mono (hardware limit — Windows cannot change it), so it sounds muffled.";
+            l4 = L"Compensate with mic EQ / voice enhance; for a real gain use a separate 48 kHz mic.";
+        } else {
+            l1 = L"检测到 16 kHz 单声道录音（语音通话模式），录出来会偏闷。";
+            l2 = L"可在 控制面板 → 声音 → 录制 → 属性 → 高级 里改为 48 kHz。";
+            l3 = L"16 kHz mono recording (voice-call mode) sounds muffled.";
+            l4 = L"Change it to 48 kHz in Control Panel → Sound → Recording → Properties → Advanced.";
+        }
+        TextLeft(g, nb.X + (REAL)S(12), nb.Y + (REAL)S(5),
+                 st.T(l1, l3), MakeF(S(11)), t.warn);
+        TextLeft(g, nb.X + (REAL)S(12), nb.Y + (REAL)S(23),
+                 st.T(l2, l4), MakeF(S(11)), t.textDim);
+        y += S(52);
     }
 
     // 底部说明
@@ -1631,8 +1646,8 @@ inline void DrawSettings(Graphics& g, AppState& st) {
           L"Keep the window above other apps; off by default so it never covers games or video",
           st.setAlwaysOnTop },
         { L"录音设备自动切换", L"Auto-switch microphone",
-          L"耳机在线时把默认录音切到耳机麦；NVIDIA Broadcast 不会跟随，需在它里面单独选",
-          L"Use the headset mic as default input while it is on; NVIDIA Broadcast does not follow this",
+          L"耳机在线时把默认录音切到耳机麦；手动选了 NVIDIA Broadcast 等虚拟麦后自动切换会让步",
+          L"Use the headset mic as default input while it is on; a manually selected virtual mic (NVIDIA Broadcast) is left alone",
           st.setRecAuto },
     };
 

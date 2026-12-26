@@ -55,6 +55,7 @@ struct Endpoint {
   DWORD state = 0;
   DevKind kind = KIND_OTHER;
   std::wstring fmt;      // 例如 "48000 Hz · 2ch · 32bit"（读不到则为空）
+  bool fmtFixed16 = false; // 当前是 16k 单声道且硬件只支持这一种（独占探测 48k 也失败）
   std::wstring btMac;    // 蓝牙端点的 MAC（12 位十六进制，非蓝牙为空）
   int batt = -1;         // 蓝牙耳机电量 0..100（-1 = 未知）
 };
@@ -309,7 +310,7 @@ public:
         ps->Release();
       }
       ep.kind = Classify(ep.name, btNames);
-      ep.fmt = MixFormatOf(dev);
+      ep.fmt = MixFormatOf(dev, &ep.fmtFixed16);
       // 蓝牙端点：提取 MAC 并读电量（Windows 设置页同源数据）
       if (epInstanceId.find(L"BTHENUM") != std::wstring::npos) {
         ep.btMac = BtMacFromInstanceId(epInstanceId);
@@ -327,8 +328,9 @@ public:
   }
 
   // 读设备的混音格式（采样率/声道/位深），显示在设备页
-  static std::wstring MixFormatOf(IMMDevice* dev) {
+  static std::wstring MixFormatOf(IMMDevice* dev, bool* fixed16 = nullptr) {
     if (!dev) return L"";
+    if (fixed16) *fixed16 = false;
     IAudioClient* ac = nullptr;
     if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac)) || !ac)
       return L"";
@@ -340,6 +342,25 @@ public:
                (unsigned)wf->nSamplesPerSec, (unsigned)wf->nChannels,
                (unsigned)wf->wBitsPerSample);
       out = buf;
+      // ★ 16 kHz 单声道到底能不能改：shared 模式 IsFormatSupported 只认当前混音格式，
+      //   必须用 EXCLUSIVE 探测硬件是否另外支持 48 kHz（实测 EPOS H3PRO 麦克风：
+      //   dongle / USB 两条路都只上报 16k1ch，48k 独占探测 AUDCLNT_E_UNSUPPORTED_FORMAT，
+      //   即硬件上限，Windows「高级」里根本没有 48k 选项，不能建议用户去改）。
+      if (fixed16 && wf->nSamplesPerSec == 16000 && wf->nChannels == 1) {
+        bool wide = false;
+        for (WORD ch = 1; ch <= 2 && !wide; ch++) {
+          WAVEFORMATEX c = {};
+          c.wFormatTag = WAVE_FORMAT_PCM;
+          c.nChannels = ch;
+          c.nSamplesPerSec = 48000;
+          c.wBitsPerSample = 16;
+          c.nBlockAlign = (WORD)(ch * 2);
+          c.nAvgBytesPerSec = 48000 * c.nBlockAlign;
+          if (ac->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &c, nullptr) == S_OK)
+            wide = true;
+        }
+        *fixed16 = !wide;
+      }
       CoTaskMemFree(wf);
     }
     ac->Release();
@@ -2196,8 +2217,22 @@ static void RefreshBroadcastInput() {
 // 录音设备自动切换：EPOS 耳机在线 → 耳机麦，否则回落到主板麦。
 // ★ NVIDIA Broadcast 这类虚拟麦克风不会跟随这里 —— 它按设备名锁定输入源。
 //   开了这个开关只影响"默认录音设备"，Broadcast 内部仍需手动选。
+// ★ 用户手动选了虚拟麦（Broadcast 等）时必须让步：之前会在 0.5 秒内被
+//   RECSWITCH 抢回耳机麦，表现为"录音设备选不了 Broadcast"。虚拟麦常驻在线，
+//   默认输入是它就一直保持，直到用户改选别的或它消失。
 static void AutoDecideInput() {
   if (g_dryRun) return;
+  std::wstring cur = g_audio.DefaultId(eConsole, true);
+  for (auto& e : g_epc) {
+    if (e.id == cur && e.kind == KIND_VIRTUAL) {
+      static std::wstring heldId;
+      if (heldId != cur) {
+        heldId = cur;
+        Log(L"rec: keep virtual input [%ls] (auto-switch yields)", e.name.c_str());
+      }
+      return;
+    }
+  }
   const Endpoint* want = nullptr;
   // 优先级与输出侧保持一致：蓝牙耳机 → EPOS 耳机 → 主板声卡。
   // 只按"EPOS 在线/离线"二分是不够的 —— 同时有蓝牙耳机时会选错。
@@ -2208,7 +2243,6 @@ static void AutoDecideInput() {
     for (auto& e : g_epc) if (e.kind == KIND_REALTEK) { want = &e; break; }
   if (!want) return;
 
-  std::wstring cur = g_audio.DefaultId(eConsole, true);
   if (cur == want->id) return;
   static DWORD last = 0;
   DWORD now = GetTickCount();

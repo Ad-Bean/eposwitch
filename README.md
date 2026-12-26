@@ -27,9 +27,16 @@ executable, no installer, no driver, no runtime dependencies.
   skipped on USB (the service rejects them), and local EQ/effects are re-pushed when
   the link changes (dongle ↔ cable).
 - **Recording device auto-switch** — when enabled, follows Bluetooth mic → EPOS mic →
-  motherboard mic on connect/disconnect. NVIDIA Broadcast keeps the physical device it
-  latched onto (it ignores the Windows default); its actual input is read from its own
-  log and shown next to the virtual device, with a "disconnected" hint if it vanishes.
+  motherboard mic on connect/disconnect. A manually selected virtual mic (NVIDIA
+  Broadcast, ...) is left alone so the auto-switch never steals the default input back.
+  NVIDIA Broadcast keeps the physical device it latched onto (it ignores the Windows
+  default); its actual input is read from its own log and shown next to the virtual
+  device, with a "disconnected" hint if it vanishes.
+- **Honest format hints** — capture endpoints that only offer 16 kHz mono (EPOS H3PRO on
+  both dongle and USB) are probed in exclusive mode: if the hardware has no wideband
+  format the notice says Windows cannot change it and suggests EQ / a separate mic,
+  instead of pointing to a setting that does not exist. Configurable 16 kHz devices still
+  get the "switch to 48 kHz in Windows" hint.
 - **Per-app EQ presets** — rules like `cs2.exe = ESPORT` automatically switch presets
   when a game comes to the foreground (editable in-app, stored in `profiles.txt`).
 - **Live ANC state** — reads the headset's ANC on/off through the dongle's vendor HID
