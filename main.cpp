@@ -2769,45 +2769,58 @@ static void AncMonitorLoop() {
         if (!GetOverlappedResult(h, &ov, &got, FALSE)) break;
       }
       if (got >= 2) {
-        // 与上一份报告逐字节比对（所有 report id 都记），最多打印 12 处差异
-        static BYTE lastRep[256] = {};
-        static DWORD lastLen = 0;
-        bool changed = (got != lastLen) || memcmp(lastRep, buf.data(), got) != 0;
-        if (changed) {
-          std::wstring d;
-          wchar_t b[40];
-          if (lastLen == 0) {
-            Log(L"hid: first report id=%u len=%u", buf[0], got);
-          } else {
-            int shown = 0;
-            DWORD n = got < lastLen ? got : lastLen;
-            for (DWORD i = 0; i < n && shown < 12; i++) {
-              if (lastRep[i] != buf[i]) {
-                swprintf(b, 40, L" [%u]%02x>%02x", i, lastRep[i], buf[i]);
-                d += b; shown++;
+        // 与上一份报告逐字节比对（所有 report id 都记）——仅调试用：
+        // 遥测/字符串类报告每秒都在变，常开会把日志刷到几十 MB（实测 17 MB），
+        // 所以只在设置了 EPOSWITCH_HID_DEBUG 环境变量时才打。
+        static bool hidDbg = [] {
+          wchar_t v[8] = {};
+          return GetEnvironmentVariableW(L"EPOSWITCH_HID_DEBUG", v, 8) > 0;
+        }();
+        if (hidDbg) {
+          static BYTE lastRep[256] = {};
+          static DWORD lastLen = 0;
+          bool changed = (got != lastLen) || memcmp(lastRep, buf.data(), got) != 0;
+          if (changed) {
+            std::wstring d;
+            wchar_t b[40];
+            if (lastLen == 0) {
+              Log(L"hid: first report id=%u len=%u", buf[0], got);
+            } else {
+              int shown = 0;
+              DWORD n = got < lastLen ? got : lastLen;
+              for (DWORD i = 0; i < n && shown < 12; i++) {
+                if (lastRep[i] != buf[i]) {
+                  swprintf(b, 40, L" [%u]%02x>%02x", i, lastRep[i], buf[i]);
+                  d += b; shown++;
+                }
               }
+              if (got != lastLen) { swprintf(b, 40, L" len %u>%u", lastLen, got); d += b; }
+              Log(L"hid: id=%u diff%ls", buf[0], d.c_str());
             }
-            if (got != lastLen) { swprintf(b, 40, L" len %u>%u", lastLen, got); d += b; }
-            Log(L"hid: id=%u diff%ls", buf[0], d.c_str());
+            DWORD cp = got < sizeof(lastRep) ? got : (DWORD)sizeof(lastRep);
+            memcpy(lastRep, buf.data(), cp);
+            lastLen = got;
           }
-          DWORD cp = got < sizeof(lastRep) ? got : (DWORD)sizeof(lastRep);
-          memcpy(lastRep, buf.data(), cp);
-          lastLen = got;
         }
 
         // ---- vendor 报告解析（107 字节，report id=1，从 byte1 起是 uint16 小端字段数组）----
-        //   w2 = byte5/6  : 4  = 空闲心跳（约 2 秒一份）；271(0x010f) = 一次用户操作
-        //   w5 = byte11/12: 95 空闲 / 140 ANC关 / 153 ANC开（与 w8 联动，含义仍未定）
-        //   w8 = byte17/18: ANC 状态，只有 0/1 有意义；心跳里是 40(0x28) 这个占位值
+        //   w2 = byte5/6  : 4 = 空闲遥测（约 1~2 秒一份）；271(0x010f) = ANC 物理键事件；
+        //                   272 / 12293 等是别的报告类型（按钮/字符串缓冲）
+        //   w5 = byte11/12: ANC 键事件里必为 140(0x8c)=关 或 153(0x99)=开；其余报告是别的字段
+        //   w8 = byte17/18: 与 w5 联动 0/1；其他类型报告里 byte17-18 也可能碰巧是 0/1
         //
-        // ★ 这里踩过的坑：旧代码用 buf[17] ? 1 : 0 判状态，把心跳的 0x28 当成"开"，
-        //   并且每 2 秒一次的心跳会把刚拨出来的真实状态冲掉 —— 所以 UI 永远在跳，
-        //   用户永远不知道 ANC 到底是开是关。现在只认 0/1，其余一律当心跳忽略。
+        // ★ 这里踩过两次坑：
+        //   1) 旧代码 `buf[17] ? 1 : 0` 把心跳的 0x28 当成"开"；
+        //   2) 只认 w8∈{0,1} 仍不够：21:02 实测真实按键报告恒为 w2=271 + w5=140/153，
+        //      而 w2=4 的遥测报告（含 ASCII 缓冲）里 byte17-18 也会偶然是 0/1，
+        //      旧条件会把这些报告当成 ANC 事件 —— 导致状态乱跳、把错值写进 settings.ini。
+        //   现在四元组全部对齐（w2=271 且 w5∈{140,153} 且 w8 与 w5 一致）才认。
         if (buf[0] == 1 && got >= 19) {
           int w2 = buf[5]  | (buf[6]  << 8);
           int w5 = buf[11] | (buf[12] << 8);
           int w8 = buf[17] | (buf[18] << 8);
-          if (w8 == 0 || w8 == 1) {
+          if (w2 == 271 && (w5 == 140 || w5 == 153) &&
+              w8 == (w5 == 153 ? 1 : 0)) {
             // 只写原子槽 + 置脏；主线程在 WM_TIMER 里合入 g_app 并落盘
             g_ancEvAt = GetTickCount();
             g_ancEvState = w8;
@@ -2815,16 +2828,6 @@ static void AncMonitorLoop() {
             Log(L"anc: state=%d level=%d (event w2=%d)", w8, w5, w2);
             g_ancDirty = true;
             if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
-          } else if (w8 != 40) {
-            // 心跳的占位值不只有 0x28：有线/USB 直连模式下是 60(0x3C)、80、100
-            // （实测 2026-12-23），每 ~1.5 秒一条。以前无脑打日志，日志被刷到
-            // 30 万行。改成「只有值发生变化时记一条」，既留痕又不刷屏。
-            static int lastUnknownW8 = -1;
-            if (w8 != lastUnknownW8) {
-              lastUnknownW8 = w8;
-              Log(L"anc: unknown w8=%d w2=%d w5=%d (heartbeat in this link mode, ignored)",
-                  w8, w2, w5);
-            }
           }
         }
       }
