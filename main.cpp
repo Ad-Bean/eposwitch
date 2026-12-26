@@ -1374,7 +1374,8 @@ static bool SetAutostart(bool on) {
   if (on) {
     wchar_t path[MAX_PATH] = {0};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring v = L"\"" + std::wstring(path) + L"\"";
+    // 带 --autostart：登录后静默进入托盘，不弹主窗口（业界常见做法，Run 键带启动参数）
+    std::wstring v = L"\"" + std::wstring(path) + L"\" --autostart";
     ok = (RegSetValueExW(k, kRunValue, 0, REG_SZ, (const BYTE*)v.c_str(),
                          (DWORD)((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
   } else {
@@ -3489,6 +3490,44 @@ static void ApplySoundToDevice2() {
 static void StartApoInstall(HWND hwnd);
 static void StartEqSelfTest(HWND hwnd);
 
+// 启用 / 停用通用输出 EQ（设置页 Equalizer APO 管理卡片用）。
+// 未安装或写不进 config 时保持关闭，并用应用内模态卡片说明原因。
+static void SetApoEqEnabled(bool nv) {
+  if (nv) {
+    std::wstring err;
+    if (!apoeq::Installed()) {
+      g_app.setApoEq = false;
+      Log(L"apo: enable failed: not installed");
+      g_app.apoOpen = true;
+      g_app.apoProgress = -1.0f;
+      g_app.apoMode = eui2::APO_MODE_INSTALL;
+      g_app.apoMsg.clear();
+    } else if (!apoeq::EnsureInclude(err)) {
+      g_app.setApoEq = false;
+      Log(L"apo: enable failed: %ls", err.c_str());
+      g_app.apoOpen = true;
+      g_app.apoProgress = -1.0f;
+      g_app.apoMode = eui2::APO_MODE_WRITEFAIL;
+      g_app.apoMsg = err;
+    } else {
+      g_app.setApoEq = true;
+      g_app.apoInstalled = true;
+      g_app.apoOpen = false;
+      g_apoLastSig.clear();
+      Log(L"settings: apo eq enabled");
+      SyncApoEq();
+    }
+  } else {
+    std::wstring err;
+    apoeq::WriteEqFile(std::string(), err);   // 清空我们的 include 文件
+    g_app.setApoEq = false;
+    g_apoLastSig.clear();
+    Log(L"settings: apo eq disabled");
+  }
+  SaveSettings(CurrentSettings());
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
 static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
   const eui2::Metrics& m = eui2::M();
   const int dd = m.dpi;
@@ -3678,6 +3717,36 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     else                g_app.sound.sideToneLevel = pct * 20.0;
     g_panel.sound = g_app.sound;
     ApplySoundToDevice2();
+    break;
+  }
+
+  // Equalizer APO 管理卡片按钮（设置页）
+  case eui2::CID_APO_MANAGE: {
+    switch (h.index) {
+    case eui2::APO_M_TOGGLE:
+      SetApoEqEnabled(!g_app.setApoEq);
+      break;
+    case eui2::APO_M_INSTALL:
+      Log(L"apo: card install clicked");
+      StartApoInstall(g_hwnd);
+      break;
+    case eui2::APO_M_UNINSTALL:
+      Log(L"apo: card uninstall clicked");
+      g_app.apoOpen = true;
+      g_app.apoMode = eui2::APO_MODE_UNINSTALL_CONFIRM;
+      g_app.apoMsg.clear();
+      InvalidateRect(g_hwnd, nullptr, FALSE);
+      break;
+    case eui2::APO_M_OPENPAGE:
+      apoeq::OpenOfficialPage();
+      break;
+    case eui2::APO_M_OPENCFG: {
+      std::wstring cd = apoeq::ConfigDir();
+      if (!cd.empty()) ::ShellExecuteW(nullptr, L"explore", cd.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      break;
+    }
+    default: break;
+    }
     break;
   }
 
@@ -3887,11 +3956,11 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       break;
 
     case eui2::ACT_SET_TOGGLE: {
-      bool* fields[11] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
+      bool* fields[10] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
                            &g_app.setAutoRestore, &g_app.setBattAlert, &g_app.setAppPreset,
                            &g_app.setHotkeys, &g_app.setVolOsd, &g_app.setAlwaysOnTop,
-                           &g_app.setRecAuto, &g_app.setApoEq };
-      if (h.index >= 0 && h.index < 11) {
+                           &g_app.setRecAuto };
+      if (h.index >= 0 && h.index < 10) {
         bool nv = !*fields[h.index];
         *fields[h.index] = nv;
         switch (h.index) {
@@ -3930,37 +3999,6 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
             g_recAutoSwitch = nv;
             Log(L"settings: auto-switch microphone -> %d", (int)nv);
             break;
-          case 10: { // 通用输出 EQ（Equalizer APO）
-            if (nv) {
-              std::wstring err;
-              if (!apoeq::EnsureInclude(err)) {
-                *fields[h.index] = false;       // 失败 → 保持关闭
-                Log(L"settings: apo eq enable failed: %ls", err.c_str());
-                g_app.apoOpen = true;
-                g_app.apoProgress = -1.0f;
-                if (!apoeq::Installed()) {
-                  // 未安装：显示应用内引导卡片（下载并安装 / 打开下载页 / 取消）
-                  g_app.apoMode = eui2::APO_MODE_INSTALL;
-                  g_app.apoMsg.clear();
-                } else {
-                  // 已安装但写不进去（config 权限）
-                  g_app.apoMode = eui2::APO_MODE_WRITEFAIL;
-                  g_app.apoMsg = err;
-                }
-                InvalidateRect(g_hwnd, nullptr, FALSE);
-              } else {
-                g_app.apoOpen = false;
-                g_apoLastSig.clear();
-                Log(L"settings: apo eq enabled");
-              }
-            } else {
-              std::wstring err;
-              apoeq::WriteEqFile(std::string(), err);   // 清空我们的 include 文件
-              g_apoLastSig.clear();
-              Log(L"settings: apo eq disabled");
-            }
-            break;
-          }
           default: break;
         }
         SaveSettings(CurrentSettings());
@@ -4192,6 +4230,7 @@ static void PollDeviceList() {
 // 按"设备名 + 当前 9 段曲线"签名重写 Equalizer APO include 文件（不变则跳过）。
 static void SyncApoEq() {
   if (!g_app.setApoEq) return;
+  if (!apoeq::Installed()) return;   // 已卸载/未装：不反复尝试写配置
   const Endpoint* ep = nullptr;
   for (auto& e : g_eps) if (e.id == g_app.currentOutputId) { ep = &e; break; }
   if (!ep) return;
@@ -4667,6 +4706,29 @@ static void HandleApoBtn(int id) {
     std::wstring cd = apoeq::ConfigDir();
     if (!cd.empty()) ::ShellExecuteW(nullptr, L"explore", cd.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     Log(L"apo: open config dir -> %ls", cd.c_str());
+    break;
+  }
+  case eui2::APO_B_UNINSTALL: {
+    Log(L"apo: uninstall confirmed -> launching official uninstaller");
+    // 先停用本程序的桥接（清空 include），保证即使卸载向导取消也不会残留半吊子处理
+    if (g_app.setApoEq) {
+      std::wstring e;
+      apoeq::WriteEqFile(std::string(), e);
+      g_app.setApoEq = false;
+      g_apoLastSig.clear();
+      SaveSettings(CurrentSettings());
+    }
+    std::wstring err;
+    if (apoeq::RunUninstaller(err)) {
+      g_app.apoMode = eui2::APO_MODE_UNINSTALL_LAUNCHED;
+      g_app.apoMsg.clear();
+      Log(L"apo: uninstaller launched");
+    } else {
+      g_app.apoMode = eui2::APO_MODE_UNINSTALL_FAIL;
+      g_app.apoMsg = err;
+      Log(L"apo: uninstaller launch failed: %ls", err.c_str());
+    }
+    InvalidateRect(g_hwnd, nullptr, FALSE);
     break;
   }
   default: break;
@@ -5552,6 +5614,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         }
         PollDeviceList();
         g_app.pipeReady = g_pipe.Ready();
+        // Equalizer APO 可插拔状态：定时同步已安装与否（安装/卸载向导结束后自动反映到卡片）
+        {
+          bool inst = apoeq::Installed();
+          if (inst != g_app.apoInstalled) {
+            g_app.apoInstalled = inst;
+            g_apoLastSig.clear();
+            if (inst) {
+              Log(L"apo: detected installed");
+            } else {
+              if (g_app.setApoEq) {
+                g_app.setApoEq = false;
+                SaveSettings(CurrentSettings());
+                Log(L"apo: removed -> generic output EQ auto-disabled");
+              } else {
+                Log(L"apo: no longer installed");
+              }
+            }
+            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+          }
+        }
         // 音效状态防抖落盘：改动后 1.2 秒无新操作才写，避免拖 EQ 时刷盘几百次
         if (g_soundDirtyAt && GetTickCount() - g_soundDirtyAt > 1200) {
           g_soundDirtyAt = 0;
@@ -5643,6 +5725,21 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
   return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// 精确按 token 匹配命令行开关（lpCmdLine 不含程序名，忽略大小写）
+static bool CmdHasFlag(const wchar_t* cmd, const wchar_t* flag) {
+  if (!cmd || !flag || !*flag) return false;
+  const size_t fl = wcslen(flag);
+  const wchar_t* p = cmd;
+  while (*p) {
+    while (*p == L' ' || *p == L'\t' || *p == L'"') p++;
+    if (!*p) break;
+    const wchar_t* s = p;
+    while (*p && *p != L' ' && *p != L'\t' && *p != L'"') p++;
+    if ((size_t)(p - s) == fl && _wcsnicmp(s, flag, fl) == 0) return true;
+  }
+  return false;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   g_inst = inst;
   g_tBoot = GetTickCount();
@@ -5668,6 +5765,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
     return cnt;     // 退出码 = 找到的数量
   }
   g_dryRun = (lpCmdLine && wcsstr(lpCmdLine, L"--dry-run") != nullptr);
+  // 静默启动：开机自启（--autostart）或手动 --silent / --minimized，只驻留托盘不弹窗
+  const bool silentStart = CmdHasFlag(lpCmdLine, L"--autostart") ||
+                           CmdHasFlag(lpCmdLine, L"--silent") ||
+                           CmdHasFlag(lpCmdLine, L"--minimized");
   // 调试开关：--sim-battery=15 用于验证低电量提醒，不影响真实读数路径
   if (lpCmdLine) {
     const wchar_t* sb = wcsstr(lpCmdLine, L"--sim-battery=");
@@ -5786,15 +5887,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   //   以前 g_app.presets 在这里还是空的，重启后高亮永远丢失（用户实测报的 bug）。
   ReloadPresets();
   { AppSettings a = LoadSettings(); ApplySettings(a); }
+  g_app.apoInstalled = apoeq::Installed();
   ApplyTopMost(g_app.setAlwaysOnTop);
 
   // EPOS 管道：GSUIPipe 只能有一个 server，官方 UI 开着时我们无法接管
   // ★ 先显示窗口，再做慢初始化。
   //   之前是"连管道 + UpdateTray（HID 枚举）"全做完才 ShowWindow，
   //   实测窗口要 4.1 秒才可见、8 秒才能交互。
-  ShowWindow(g_hwnd, SW_SHOW);
-  UpdateWindow(g_hwnd);
-  Log(L"[BOOT +%lu ms] first paint done (window visible)", GetTickCount() - g_tBoot);
+  // ★ 开机自启（Run 键带 --autostart）或手动 --silent / --minimized：
+  //   静默进托盘，不显示窗口、不抢前台；点托盘图标或其它入口照常弹出。
+  if (silentStart) {
+    g_winVisible = false;
+    Log(L"[BOOT +%lu ms] silent start -> tray only (window hidden)", GetTickCount() - g_tBoot);
+  } else {
+    ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+    Log(L"[BOOT +%lu ms] first paint done (window visible)", GetTickCount() - g_tBoot);
+  }
 
   DWORD tInit = GetTickCount();
   g_pipeReady = g_pipe.Start();

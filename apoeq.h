@@ -37,7 +37,10 @@ inline std::wstring ConfigDir() {
   return L"";
 }
 
-inline bool Installed() { return !ConfigDir().empty(); }
+inline bool Installed() {
+  std::wstring d = ConfigDir();
+  return !d.empty() && FileExists(d + L"\\config.txt");
+}
 
 inline bool ReadAll(const std::wstring& path, std::string& out) {
   HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ,
@@ -418,6 +421,50 @@ inline bool ValidInstaller(const std::wstring& path) {
 // 以管理员身份启动安装包（会弹 UAC）；失败返回 false。
 inline bool RunInstaller(const std::wstring& path, std::wstring& err) {
   HINSTANCE h = ::ShellExecuteW(nullptr, L"runas", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  if ((INT_PTR)h <= 32) {
+    wchar_t b[64]; swprintf(b, 64, L"ShellExecute 失败 (%ld)", (long)(INT_PTR)h);
+    err = b;
+    return false;
+  }
+  return true;
+}
+
+// Equalizer APO 安装目录（config 的上一级）；找不到返回空
+inline std::wstring InstallDir() {
+  std::wstring cd = ConfigDir();
+  if (!cd.empty()) {
+    size_t p = cd.find_last_of(L"\\/");
+    if (p != std::wstring::npos) return cd.substr(0, p);
+  }
+  static const wchar_t* kDirs[] = {
+      L"C:\\Program Files\\EqualizerAPO",
+      L"C:\\Program Files (x86)\\EqualizerAPO",
+  };
+  for (const wchar_t* d : kDirs) {
+    if (FileExists(d)) return d;
+  }
+  return L"";
+}
+
+// 官方卸载程序路径；未安装或没有 Uninstall.exe 返回空
+inline std::wstring UninstallerPath() {
+  std::wstring dir = InstallDir();
+  if (dir.empty()) return L"";
+  std::wstring u = dir + L"\\Uninstall.exe";
+  return FileExists(u) ? u : L"";
+}
+
+// 以管理员身份启动官方卸载向导（NSIS Uninstall.exe，会弹 UAC）。
+// 不传 /S：保留官方卸载向导的确认与重启提示，避免静默卸载到一半没反馈。
+inline bool RunUninstaller(std::wstring& err) {
+  std::wstring u = UninstallerPath();
+  if (u.empty()) {
+    err = L"未找到 Equalizer APO 的 Uninstall.exe（可能已被手动移除）";
+    return false;
+  }
+  std::wstring dir = InstallDir();
+  HINSTANCE h = ::ShellExecuteW(nullptr, L"runas", u.c_str(), nullptr,
+                                dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
   if ((INT_PTR)h <= 32) {
     wchar_t b[64]; swprintf(b, 64, L"ShellExecute 失败 (%ld)", (long)(INT_PTR)h);
     err = b;

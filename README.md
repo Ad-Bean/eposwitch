@@ -40,14 +40,24 @@ executable, no installer, no driver, no runtime dependencies.
 - **Generic output EQ (Equalizer APO)** — for outputs that are not the EPOS headset
   (wired IEMs on the motherboard jack, speakers): the same 9-band speaker EQ is bridged
   into Equalizer APO through a managed `Include: eposwitch_eq.txt`, scoped with
-  `Device:` to the current default output. The install flow is built in — it downloads
-  the official APO installer and launches it elevated; no restart of Windows was needed
-  on the test machine. A loopback self-test plays nine test tones through the default
-  output and measures the captured curve to tell you whether the EQ is actually in
-  effect (and reports max deviation in dB). Off by default; turning it off clears the
-  include file. It only loads a single 9-band GraphicEQ per stream — a few biquads, no
-  convolution, negligible CPU. The selected preset is now saved and restored across
-  restarts.
+  `Device:` to the current default output. A dedicated **Equalizer APO card** on the
+  Settings page manages it end to end: live status (not installed / installed / active),
+  download-and-install (built in — fetches the official APO installer and launches it
+  elevated, no restart of Windows was needed on the test machine), enable/disable,
+  uninstall (confirmation card, then launches the official uninstaller elevated) and
+  open config folder. It is fully pluggable: uninstalling Equalizer APO auto-disables
+  the bridge, and reinstalling brings the card back to "installed" so it can be enabled
+  again. A loopback self-test plays nine test tones through the default output and
+  measures the captured curve to tell you whether the EQ is actually in effect (and
+  reports max deviation in dB). Off by default; disabling clears the include file. It
+  only loads a single 9-band GraphicEQ per stream — a few biquads, no convolution,
+  negligible CPU. The selected preset is saved and restored across restarts.
+- **Silent autostart** — the Windows Run entry is written as
+  `"<path>\eposwitch.exe" --autostart`, so signing in starts the app straight in the
+  tray with no window popup and no foreground steal (same industry habit as Electron's
+  `openAsHidden` / `--minimized` flags). Clicking the tray icon brings the window up as
+  usual. `--silent` and `--minimized` do the same when launched manually from a shortcut.
+  The Settings row label reflects this ("Start silently in the tray after you sign in").
 - **Per-app EQ presets** — rules like `cs2.exe = ESPORT` automatically switch presets
   when a game comes to the foreground (editable in-app, stored in `profiles.txt`).
 - **Live ANC state** — reads the headset's ANC on/off through the dongle's vendor HID

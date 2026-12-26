@@ -1684,6 +1684,7 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
     const bool eqRes = (st.apoMode == APO_MODE_EQTEST_RESULT);
     const bool failMode = (st.apoMode == APO_MODE_DLFAIL || st.apoMode == APO_MODE_RUNFAIL ||
                            st.apoMode == APO_MODE_WRITEFAIL ||
+                           st.apoMode == APO_MODE_UNINSTALL_FAIL ||
                            (eqRes && st.eqTestVerdict != 1));
     const wchar_t* title; const wchar_t* tag;
     switch (st.apoMode) {
@@ -1722,6 +1723,18 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
     case APO_MODE_EQTEST_RESULT:
         title = st.T(L"EQ 自检结果", L"EQ self-test result");
         tag   = st.T(L"回环实测频响 vs 设置曲线（相对 1 kHz）", L"Loopback response vs configured curve (relative to 1 kHz)");
+        break;
+    case APO_MODE_UNINSTALL_CONFIRM:
+        title = st.T(L"卸载 Equalizer APO？", L"Uninstall Equalizer APO?");
+        tag   = st.T(L"可插拔：卸载后所有设备恢复直通，本程序其余功能不受影响", L"Pluggable: all devices go back to passthrough; the rest of this app keeps working");
+        break;
+    case APO_MODE_UNINSTALL_LAUNCHED:
+        title = st.T(L"已启动 Equalizer APO 卸载程序", L"Equalizer APO uninstaller launched");
+        tag   = st.T(L"按官方卸载向导完成即可", L"Finish the official uninstall wizard");
+        break;
+    case APO_MODE_UNINSTALL_FAIL:
+        title = st.T(L"无法启动 Equalizer APO 卸载程序", L"Could not start the Equalizer APO uninstaller");
+        tag   = st.T(L"通用输出 EQ 已先停用（如之前开启）", L"Generic output EQ has been switched off first (if it was on)");
         break;
     default:
         title = st.T(L"Equalizer APO", L"Equalizer APO");
@@ -1766,8 +1779,8 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         const wchar_t* steps[4] = {
             st.T(L"1  下载安装", L"1  Install"),
             st.T(L"2  勾选设备", L"2  Pick device"),
-            st.T(L"3  重启电脑", L"3  Reboot"),
-            st.T(L"4  打开开关", L"4  Enable"),
+            st.T(L"3  按需重启", L"3  If asked"),
+            st.T(L"4  回来启用", L"4  Enable"),
         };
         REAL gap = S(8);
         REAL pw = (bw - gap * 3) / 4;
@@ -1778,9 +1791,10 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             TextCenter(g, pr, steps[i], MakeF(S(11)), i == 0 ? t.accent : t.textDim);
         }
 
-        para(st.T(L"装好后在 Configurator / Device Selector 里勾选输出设备（例如 Speakers (Realtek(R) Audio)），重启电脑，再回来打开这个开关。",
+        para(st.T(L"装好后在 Configurator / Device Selector 里勾选输出设备（例如 Speakers (Realtek(R) Audio)），按向导完成（多数机器无需重启，如提示重启再重启），再回来启用通用输出 EQ。",
                   L"After installing, tick your output device (e.g. Speakers (Realtek(R) Audio)) in "
-                  L"Configurator / Device Selector, reboot Windows, then come back and turn this switch on."),
+                  L"Configurator / Device Selector, finish the wizard (usually no reboot is needed; reboot if it asks), "
+                  L"then come back and enable Generic output EQ."),
              bx, card.Y + S(178), bw, S(72), MakeF(S(11)), t.textDim);
 
         TextLeft(g, bx, card.Y + S(254), st.T(L"官方来源：SourceForge · equalizerapo 1.4.2 · x64",
@@ -1818,9 +1832,9 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             else wcscpy(pb, st.T(L"连接中…", L"Connecting..."));
             TextRightVC(g, RectF(bx, card.Y + S(128), bw, S(20)), pb, MakeF(S(11), true), t.accent, S(2));
         }
-        para(st.T(L"下载完成后会自动启动安装程序（Windows 会请求管理员权限）。安装时记得勾选输出设备并重启电脑。",
+        para(st.T(L"下载完成后会自动启动安装程序（Windows 会请求管理员权限）。安装时记得勾选输出设备。",
                   L"When the download finishes the installer starts automatically (Windows will ask for admin rights). "
-                  L"Remember to tick your output device and reboot."),
+                  L"Remember to tick your output device."),
              bx, card.Y + S(154), bw, S(46), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_LAUNCHED) {
         para(st.T(L"官方安装程序已启动，请在 Windows 的 UAC 提示里点「是」。",
@@ -1829,9 +1843,9 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         const wchar_t* lines[3] = {
             st.T(L"在 Configurator / Device Selector 里勾选输出设备，例如 Speakers (Realtek(R) Audio)",
                  L"Tick your output device in Configurator / Device Selector, e.g. Speakers (Realtek(R) Audio)"),
-            st.T(L"完成安装并重启电脑", L"Finish the install and reboot Windows"),
-            st.T(L"回到本程序，在设置页重新打开「通用输出 EQ」开关",
-                 L"Come back to Settings and turn on \"Generic output EQ\" again"),
+            st.T(L"完成安装（多数机器无需重启；如向导提示重启则重启）", L"Finish the install (usually no reboot needed; reboot if the wizard asks)"),
+            st.T(L"回到本程序设置页的 Equalizer APO 卡片，点「启用通用输出 EQ」",
+                 L"Come back to the Equalizer APO card in Settings and click \"Enable generic EQ\""),
         };
         for (int i = 0; i < 3; i++) {
             REAL ry = card.Y + S(124) + (REAL)i * S(42);
@@ -1856,6 +1870,43 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         para(st.T(L"请手动找到该文件，右键「以管理员身份运行」。",
                   L"Find the file and run it as administrator (right-click → Run as administrator)."),
              bx, card.Y + S(204), bw, S(42), MakeF(S(11)), t.textDim);
+    } else if (st.apoMode == APO_MODE_UNINSTALL_CONFIRM) {
+        para(st.T(L"将先停用本程序的通用输出 EQ（清空 eposwitch_eq.txt），然后启动官方 Equalizer APO 卸载程序。",
+                  L"This first switches off our generic output EQ (clears eposwitch_eq.txt), then launches the official "
+                  L"Equalizer APO uninstaller."),
+             bx, bodyTop, bw, S(46), MakeF(S(12)), t.text);
+        para(st.T(L"卸载需要管理员权限（Windows 会弹 UAC）。卸载会移除 Equalizer APO 对所有音频设备的处理。之后可随时在本卡片重新安装。",
+                  L"Uninstalling needs administrator rights (UAC prompt) and removes Equalizer APO's processing from all "
+                  L"audio devices. You can reinstall anytime from this card."),
+             bx, card.Y + S(140), bw, S(58), MakeF(S(11)), t.textDim);
+        para(st.T(L"本程序的 EPOS 控制、混音器、设备切换等功能不受影响。",
+                  L"EPOS control, mixer, device switching and the rest of this app are unaffected."),
+             bx, card.Y + S(208), bw, S(24), MakeF(S(11)), t.textFaint);
+    } else if (st.apoMode == APO_MODE_UNINSTALL_LAUNCHED) {
+        para(st.T(L"官方卸载程序已启动，请在 Windows 的 UAC 提示里点「是」，再按卸载向导完成。",
+                  L"The official uninstaller has been launched. Allow it in the UAC prompt and finish the wizard."),
+             bx, bodyTop, bw, S(42), MakeF(S(12)), t.text);
+        const wchar_t* lines[3] = {
+            st.T(L"等待卸载向导结束", L"Wait for the uninstall wizard to finish"),
+            st.T(L"回到本页，卡片会自动变成「未安装」", L"Come back here; the card switches to \"Not installed\" automatically"),
+            st.T(L"如果向导提示重启 Windows，请重启", L"If the wizard asks to reboot Windows, reboot"),
+        };
+        for (int i = 0; i < 3; i++) {
+            REAL ry = card.Y + S(124) + (REAL)i * S(42);
+            RectF nb(bx, ry + S(4), S(22), S(22));
+            FillRound(g, nb, (REAL)S(11), t.accentSoft);
+            StrokeRound(g, nb, (REAL)S(11), t.accent, 1.0f);
+            TextCenter(g, nb, std::to_wstring(i + 1).c_str(), MakeF(S(11), true), t.accent);
+            para(lines[i], bx + S(32), ry, bw - S(32), S(40), MakeF(S(12)), t.textDim);
+        }
+    } else if (st.apoMode == APO_MODE_UNINSTALL_FAIL) {
+        std::wstring msg = st.T(L"未能启动卸载程序：", L"Could not start the uninstaller: ");
+        msg += L"\n";
+        msg += st.apoMsg;
+        para(msg, bx, bodyTop, bw, S(96), MakeF(S(12)), t.text);
+        para(st.T(L"可以在 设置 → 应用 里手动卸载 Equalizer APO。通用输出 EQ 已先停用。",
+                  L"You can uninstall Equalizer APO manually from Settings → Apps. Generic output EQ has been switched off first."),
+             bx, card.Y + S(172), bw, S(42), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_EQTEST_CONFIRM) {
         if (!st.apoMsg.empty()) {
             para(st.T(L"检测到以下应用正在播放声音：", L"These apps are currently playing audio:"),
@@ -1986,7 +2037,8 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
     for (int k = 0; k < n; k++) {
         int id = ids[k];
         bool hov = (st.hoverId == CID_APO_BTN && st.hoverIndex == id);
-        bool primary = (id == APO_B_INSTALL || id == APO_B_RETRY || id == APO_B_OK ||
+        const bool danger = (id == APO_B_UNINSTALL);
+        bool primary = (danger || id == APO_B_INSTALL || id == APO_B_RETRY || id == APO_B_OK ||
                         id == APO_B_TEST_START || id == APO_B_TEST_AGAIN);
         const wchar_t* label = L"";
         switch (id) {
@@ -2000,9 +2052,11 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         case APO_B_OPENCFG:    label = st.T(L"打开配置目录", L"Open config folder"); break;
         case APO_B_TEST_START: label = st.T(L"开始检测", L"Start test"); break;
         case APO_B_TEST_AGAIN: label = st.T(L"重新检测", L"Run again"); break;
+        case APO_B_UNINSTALL:  label = st.T(L"确认卸载", L"Uninstall"); break;
         }
         if (primary) {
-            Color bgc = hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent;
+            Color bgc = danger ? (hov ? Color(255, 0xD2, 0x4A, 0x4A) : Color(255, 0xB8, 0x3A, 0x3A))
+                        : (hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent);
             FillRound(g, br[k], (REAL)S(8), bgc);
             TextCenter(g, br[k], label, MakeF(S(12), true), Color(255, 255, 255, 255));
         } else {
@@ -2030,9 +2084,9 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         const wchar_t* hzh; const wchar_t* hen;
         bool val;
     };
-    Row rows[11] = {
+    Row rows[10] = {
         { L"开机自动启动", L"Launch at sign-in",
-          L"登录 Windows 后自动在托盘运行", L"Start silently in the tray after you sign in",
+          L"登录 Windows 后在托盘静默运行，不弹出窗口", L"Start silently in the tray after you sign in (no window popup)",
           st.setAutostart },
         { L"关闭按钮收进托盘", L"Close to tray",
           L"关掉窗口后继续在后台工作（托盘右键可退出）", L"Keep running in the background; quit from the tray menu",
@@ -2064,18 +2118,13 @@ inline void DrawSettings(Graphics& g, AppState& st) {
           L"耳机在线时把默认录音切到耳机麦；手动选了 NVIDIA Broadcast 等虚拟麦后自动切换会让步",
           L"Use the headset mic as default input while it is on; a manually selected virtual mic (NVIDIA Broadcast) is left alone",
           st.setRecAuto },
-        { L"通用输出 EQ（Equalizer APO）", L"Generic output EQ (Equalizer APO)",
-          L"把当前 9 段 EQ 曲线经 Equalizer APO 应用到 Realtek 等非 EPOS 输出；需已安装 Equalizer APO",
-          L"Apply the 9-band sound EQ to non-EPOS outputs (Realtek etc.) through Equalizer APO; requires Equalizer APO",
-          st.setApoEq },
     };
 
-    bool values[11] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
+    bool values[10] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
                         st.setAutoRestore, st.setBattAlert, st.setAppPreset,
-                        st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop, st.setRecAuto,
-                        st.setApoEq };
+                        st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop, st.setRecAuto };
 
-    for (int k = 0; k < L.setN && k < 11; k++) {
+    for (int k = 0; k < L.setN && k < 10; k++) {
         int ry = L.setY + k * L.setRowH;
         bool hov = (st.hoverId == CID_ACTION && st.actionHint == ACT_SET_TOGGLE &&
                     st.hoverIndex == k);
@@ -2107,6 +2156,82 @@ inline void DrawSettings(Graphics& g, AppState& st) {
                         : RectF(sr.X + d2 + (REAL)S(6), sr.Y, sw - d2 - (REAL)S(8), sh));
             TextCenter(g, tr, on ? st.T(L"开", L"ON") : st.T(L"关", L"OFF"), fSw,
                        on ? Color(255, 255, 255, 255) : t.textDim);
+        }
+    }
+
+    // ---- Equalizer APO 管理卡片（安装 / 卸载 / 启停，可插拔）----
+    SectionTitle(g, (REAL)L.contentX, (REAL)(L.setApoTitleY + S(4)),
+                 st.T(L"Equalizer APO · 通用输出 EQ", L"Equalizer APO · Generic output EQ"), fSec);
+    {
+        const bool inst = st.apoInstalled;
+        const bool on = inst && st.setApoEq;
+        RectF card((REAL)L.contentX, (REAL)L.setApoY, (REAL)L.contentW, (REAL)L.setApoH);
+        FillRound(g, card, (REAL)10, t.surface);
+        StrokeRound(g, card, (REAL)10, on ? t.accent : t.border, 1.0f);
+
+        // 状态点 + 状态标题
+        {
+            Color dc = on ? t.success : (inst ? t.textDim : t.warn);
+            SolidBrush db(dc);
+            g.FillEllipse(&db, card.X + (REAL)S(16), card.Y + (REAL)S(16),
+                          (REAL)S(8), (REAL)S(8));
+            std::wstring title = !inst
+                ? st.T(L"未安装（可选组件）", L"Not installed (optional)")
+                : (st.setApoEq
+                    ? st.T(L"已安装 · 通用输出 EQ 已启用", L"Installed · Generic output EQ active")
+                    : st.T(L"已安装 · 通用输出 EQ 未启用", L"Installed · Generic output EQ off"));
+            TextLeft(g, card.X + (REAL)S(32), card.Y + (REAL)S(11), title.c_str(),
+                     MakeF(S(13), true), inst ? t.text : t.warn);
+        }
+        // 说明两行
+        {
+            const wchar_t* l1; const wchar_t* l2;
+            if (inst) {
+                l1 = st.T(L"9 段扬声器 EQ 经 Equalizer APO 写入非 EPOS 输出（Realtek 等），改曲线/预设即时生效；",
+                          L"Your 9-band speaker EQ is bridged through Equalizer APO to non-EPOS outputs (Realtek etc.);");
+                l2 = st.T(L"EPOS 输出不经过它。停用或卸载后立即恢复直通，不影响 EPOS 功能。",
+                          L"EPOS output bypasses it. Disable or uninstall to restore passthrough; EPOS features keep working.");
+            } else {
+                l1 = st.T(L"Equalizer APO 是可选的系统级音频处理组件，本程序不含驱动；不装不影响 EPOS 和其他功能。",
+                          L"Equalizer APO is an optional system audio component; this app ships no driver.");
+                l2 = st.T(L"安装后可把 9 段 EQ 应用到有线耳机 / 主板声卡等非 EPOS 输出，并可随时停用或卸载。",
+                          L"Install it to apply the 9-band EQ to wired headphones / motherboard audio; disable or uninstall anytime.");
+            }
+            TextLeft(g, card.X + (REAL)S(16), card.Y + (REAL)S(36), l1, MakeF(S(11)), t.textDim);
+            TextLeft(g, card.X + (REAL)S(16), card.Y + (REAL)S(54), l2, MakeF(S(11)), t.textDim);
+        }
+        // 操作按钮（几何与命中同源：ApoManageButtons）
+        {
+            RectF br[3]; int acts[3];
+            int n = ApoManageButtons(st, L, br, acts);
+            for (int k = 0; k < n; k++) {
+                int act = acts[k];
+                bool hov = (st.hoverId == CID_APO_MANAGE && st.hoverIndex == act);
+                const wchar_t* label;
+                Color fg = t.textDim;
+                bool primary = false;
+                switch (act) {
+                case APO_M_TOGGLE:
+                    label = st.setApoEq ? st.T(L"停用通用输出 EQ", L"Disable generic EQ")
+                                        : st.T(L"启用通用输出 EQ", L"Enable generic EQ");
+                    primary = !st.setApoEq;
+                    break;
+                case APO_M_UNINSTALL: label = st.T(L"卸载 Equalizer APO", L"Uninstall Equalizer APO"); break;
+                case APO_M_OPENCFG:   label = st.T(L"打开配置目录", L"Open config folder"); break;
+                case APO_M_INSTALL:   label = st.T(L"下载并安装", L"Download & install"); primary = true; break;
+                case APO_M_OPENPAGE:  label = st.T(L"打开下载页", L"Open download page"); break;
+                default:              label = L""; break;
+                }
+                if (primary) {
+                    Color bgc = hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent;
+                    FillRound(g, br[k], (REAL)8, bgc);
+                    TextCenter(g, br[k], label, MakeF(S(12), true), Color(255, 255, 255, 255));
+                } else {
+                    FillRound(g, br[k], (REAL)8, hov ? t.surfaceHi : Color(255, 0x24, 0x29, 0x31));
+                    StrokeRound(g, br[k], (REAL)8, hov ? t.borderHi : t.border, 1.0f);
+                    TextCenter(g, br[k], label, MakeF(S(12)), hov ? t.text : t.textDim);
+                }
+            }
         }
     }
 
