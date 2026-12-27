@@ -640,12 +640,12 @@ inline void DrawSound(Graphics& g, AppState& st) {
                      outLabel);
         } else if (st.setApoEq) {
             swprintf(line, 512,
-                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 到设置页「打开 Device Selector」勾选并重启",
-                          L"Not applied: %ls is not enabled in Equalizer APO · use \"Open Device Selector\" in Settings, tick it and reboot"),
+                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 点此直达设置页，打开 Device Selector 勾选并重启",
+                          L"Not applied: %ls is not enabled in Equalizer APO · click for Settings → Open Device Selector, tick it and reboot"),
                      outLabel);
         } else {
-            wcscpy(line, st.T(L"未开启：到 设置 → Equalizer APO 卡片点「启用通用输出 EQ」",
-                              L"Off: open Settings → Equalizer APO card and click \"Enable generic EQ\""));
+            wcscpy(line, st.T(L"未开启：点此直达设置页的 Equalizer APO 卡片，启用通用输出 EQ",
+                              L"Off: click to open Settings → Equalizer APO card and enable generic EQ"));
         }
         {
             StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
@@ -1421,9 +1421,9 @@ inline void DrawDevices(Graphics& g, AppState& st) {
             l4 = L"Compensate with mic EQ / voice enhance; for a real gain use a separate 48 kHz mic.";
         } else {
             l1 = L"检测到 16 kHz 单声道录音（语音通话模式），录出来会偏闷。";
-            l2 = L"可在 控制面板 → 声音 → 录制 → 属性 → 高级 里改为 48 kHz。";
+            l2 = L"需在程序外手动改：控制面板 → 声音 → 录制 → 属性 → 高级 → 改为 48 kHz。";
             l3 = L"16 kHz mono recording (voice-call mode) sounds muffled.";
-            l4 = L"Change it to 48 kHz in Control Panel → Sound → Recording → Properties → Advanced.";
+            l4 = L"Change it manually outside this app: Control Panel → Sound → Recording → Properties → Advanced → 48 kHz.";
         }
         TextLeft(g, nb.X + (REAL)S(12), nb.Y + (REAL)S(5),
                  st.T(l1, l3), MakeF(S(11)), t.warn);
@@ -1810,9 +1810,9 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             TextCenter(g, pr, steps[i], MakeF(S(11)), i == 0 ? t.accent : t.textDim);
         }
 
-        para(st.T(L"装好后在 Configurator / Device Selector 里勾选输出设备（例如 Speakers (Realtek(R) Audio)），按向导完成（多数机器无需重启，如提示重启再重启），再回来启用通用输出 EQ。",
-                  L"After installing, tick your output device (e.g. Speakers (Realtek(R) Audio)) in "
-                  L"Configurator / Device Selector, finish the wizard (usually no reboot is needed; reboot if it asks), "
+        para(st.T(L"安装向导里（Configurator / Device Selector）勾选输出设备，例如 Speakers (Realtek(R) Audio)；按向导完成（多数机器无需重启，如提示重启再重启），再回来启用通用输出 EQ。",
+                  L"In the installer wizard (Configurator / Device Selector), tick your output device (e.g. "
+                  L"Speakers (Realtek(R) Audio)) and finish the wizard (usually no reboot is needed; reboot if it asks), "
                   L"then come back and enable Generic output EQ."),
              bx, card.Y + S(178), bw, S(72), MakeF(S(11)), t.textDim);
 
@@ -1851,17 +1851,17 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             else wcscpy(pb, st.T(L"连接中…", L"Connecting..."));
             TextRightVC(g, RectF(bx, card.Y + S(128), bw, S(20)), pb, MakeF(S(11), true), t.accent, S(2));
         }
-        para(st.T(L"下载完成后会自动启动安装程序（Windows 会请求管理员权限）。安装时记得勾选输出设备。",
+        para(st.T(L"下载完成后会自动启动安装程序（Windows 会请求管理员权限）。在安装向导里记得勾选输出设备。",
                   L"When the download finishes the installer starts automatically (Windows will ask for admin rights). "
-                  L"Remember to tick your output device."),
+                  L"Tick your output device in the installer wizard."),
              bx, card.Y + S(154), bw, S(46), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_LAUNCHED) {
         para(st.T(L"官方安装程序已启动，请在 Windows 的 UAC 提示里点「是」。",
                   L"The official installer has been launched. Allow it in the Windows UAC prompt."),
              bx, bodyTop, bw, S(42), MakeF(S(12)), t.text);
         const wchar_t* lines[3] = {
-            st.T(L"在 Configurator / Device Selector 里勾选输出设备，例如 Speakers (Realtek(R) Audio)",
-                 L"Tick your output device in Configurator / Device Selector, e.g. Speakers (Realtek(R) Audio)"),
+            st.T(L"在安装向导的 Configurator / Device Selector 里勾选输出设备，例如 Speakers (Realtek(R) Audio)",
+                 L"Tick your output device in the installer's Configurator / Device Selector, e.g. Speakers (Realtek(R) Audio)"),
             st.T(L"完成安装（多数机器无需重启；如向导提示重启则重启）", L"Finish the install (usually no reboot needed; reboot if the wizard asks)"),
             st.T(L"回到本程序设置页的 Equalizer APO 卡片，点「启用通用输出 EQ」",
                  L"Come back to the Equalizer APO card in Settings and click \"Enable generic EQ\""),
@@ -1886,16 +1886,16 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         msg += L"\n";
         msg += st.apoMsg;
         para(msg, bx, bodyTop, bw, S(120), MakeF(S(12)), t.text);
-        para(st.T(L"请手动找到该文件，右键「以管理员身份运行」。",
-                  L"Find the file and run it as administrator (right-click → Run as administrator)."),
+        para(st.T(L"点「打开所在文件夹」，右键该安装包 →「以管理员身份运行」（需在程序外手动运行）。",
+                  L"Click \"Open folder\", then right-click the installer → \"Run as administrator\" (manual step outside this app)."),
              bx, card.Y + S(204), bw, S(42), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_DSFAIL) {
         std::wstring msg = st.T(L"未能启动 Equalizer APO 的 DeviceSelector.exe：", L"Could not start Equalizer APO's DeviceSelector.exe: ");
         msg += L"\n";
         msg += st.apoMsg;
         para(msg, bx, bodyTop, bw, S(92), MakeF(S(12)), t.text);
-        para(st.T(L"也可以从开始菜单打开 Equalizer APO 的 Device Selector，或在「打开配置目录」的上一级目录里运行 DeviceSelector.exe。",
-                  L"Alternatively open Equalizer APO's Device Selector from the Start menu, or run DeviceSelector.exe from the folder above the config directory."),
+        para(st.T(L"点「打开安装目录」，手动双击其中的 DeviceSelector.exe；也可以从开始菜单打开 Equalizer APO → Device Selector。",
+                  L"Click \"Open install folder\" and run DeviceSelector.exe there manually; or open Equalizer APO → Device Selector from the Start menu."),
              bx, card.Y + S(196), bw, S(46), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_UNINSTALL_CONFIRM) {
         para(st.T(L"将先停用本程序的通用输出 EQ（清空 eposwitch_eq.txt），然后启动官方 Equalizer APO 卸载程序。",
@@ -1931,8 +1931,8 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         msg += L"\n";
         msg += st.apoMsg;
         para(msg, bx, bodyTop, bw, S(96), MakeF(S(12)), t.text);
-        para(st.T(L"可以在 设置 → 应用 里手动卸载 Equalizer APO。通用输出 EQ 已先停用。",
-                  L"You can uninstall Equalizer APO manually from Settings → Apps. Generic output EQ has been switched off first."),
+        para(st.T(L"点「打开系统应用列表」，在 Windows 设置里手动卸载 Equalizer APO（需在程序外完成）。通用输出 EQ 已先停用。",
+                  L"Click \"Open Apps list\" and uninstall Equalizer APO manually in Windows Settings (outside this app). Generic output EQ has been switched off first."),
              bx, card.Y + S(172), bw, S(42), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_EQTEST_CONFIRM) {
         if (!st.apoMsg.empty()) {
@@ -2043,18 +2043,23 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             para(st.T(L"实测信号来自系统回环（APO 处理之后的实际输出）；±0.5 dB 内的差异属于测量误差。",
                       L"Measured through system loopback (the actual output after APO processing); differences within ±0.5 dB are measurement error."),
                  bx, card.Y + S(394), bw, S(36), MakeF(S(10)), t.textFaint);
+            if (v == 2) {
+                para(st.T(L"没生效时：点「Device Selector」勾选当前输出设备（按提示重启），再点「重新检测」。",
+                          L"Not active? Click \"Device Selector\", tick the current output device (reboot if asked), then \"Run again\"."),
+                     bx, card.Y + S(440), bw, S(34), MakeF(S(11)), t.warn);
+            }
         } else {
-            para(st.eqTestMsg, bx, card.Y + S(146), bw, S(70), MakeF(S(12)), t.textDim);
-            para(st.T(L"提示：确认设置页「通用输出 EQ（Equalizer APO）」已开启、默认输出正是勾选过的那台设备，且该设备在 Equalizer APO Configurator 里已勾选。",
-                      L"Tips: make sure Generic output EQ is enabled, the default output is the device you ticked in the Equalizer APO Configurator, and that device is ticked there."),
-                 bx, card.Y + S(232), bw, S(70), MakeF(S(11)), t.textFaint);
+            // 原因已在上方状态条里（vsub = eqTestMsg），这里不再重复，只给下一步
+            para(st.T(L"提示：确认设置页「Equalizer APO · 通用输出 EQ」已开启、默认输出正是要测的那台设备，且该设备已在 Device Selector 里勾选（设置页卡片有「打开 Device Selector」按钮）。",
+                      L"Tips: make sure Generic output EQ is enabled in Settings, the default output is the device under test, and it is ticked in the Equalizer APO Device Selector (the Settings card has an \"Open Device Selector\" button)."),
+                 bx, card.Y + S(146), bw, S(70), MakeF(S(11)), t.textDim);
         }
     } else { // WRITEFAIL
         std::wstring msg = st.T(L"已检测到 Equalizer APO，但启用桥接失败：", L"Equalizer APO was found, but enabling the bridge failed: ");
         msg += st.apoMsg;
         para(msg, bx, bodyTop, bw, S(56), MakeF(S(12)), t.text);
-        para(st.T(L"请确认 config 目录可写，或右键以管理员身份运行本程序一次后再打开此开关。",
-                  L"Make sure the config folder is writable, or run this app once as administrator and turn the switch on again."),
+        para(st.T(L"先确认 config 目录可写（可点「打开配置目录」查看）；仍失败时需在程序外操作：退出本程序，右键 eposwitch.exe →「以管理员身份运行」，再回来打开这个开关。",
+                  L"Check that the config folder is writable (use \"Open config folder\"); if it still fails, do this outside the app: quit, right-click eposwitch.exe → \"Run as administrator\", then turn this switch on again."),
              bx, card.Y + S(150), bw, S(56), MakeF(S(11)), t.textDim);
     }
 
@@ -2080,6 +2085,9 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         case APO_B_TEST_START: label = st.T(L"开始检测", L"Start test"); break;
         case APO_B_TEST_AGAIN: label = st.T(L"重新检测", L"Run again"); break;
         case APO_B_UNINSTALL:  label = st.T(L"确认卸载", L"Uninstall"); break;
+        case APO_B_DEVSEL:     label = st.T(L"Device Selector", L"Device Selector"); break;
+        case APO_B_OPENINST:   label = st.T(L"打开安装目录", L"Open install folder"); break;
+        case APO_B_OPENWINAPPS: label = st.T(L"打开系统应用列表", L"Open Apps list"); break;
         }
         if (primary) {
             Color bgc = danger ? (hov ? Color(255, 0xD2, 0x4A, 0x4A) : Color(255, 0xB8, 0x3A, 0x3A))

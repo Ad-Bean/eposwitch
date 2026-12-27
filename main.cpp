@@ -1102,6 +1102,7 @@ static bool g_autoSwitch = true;
 // 设备消失或默认被外部改走即自动失效。不再偷偷把「自动切换」开关关掉。
 static std::wstring g_pinOutputId;
 static std::wstring g_apoLastSig;   // 上次写入 Equalizer APO 的签名（设备名+EQ）
+static bool g_apoScrollPending = false; // 从声音页横幅跳到设置页后，等首帧画出再滚到 APO 卡片
 static bool g_battAlertOn = true;    // 低电量提醒（设置页可关）
 static bool g_restoreOn = true;      // 耳机重连后切回输出
 static bool g_appPresetOn = true;    // 按前台应用自动切预设
@@ -3365,7 +3366,7 @@ static void FxOnClick(int id, int band, POINT p) {
       } else {
         Log(L"sound: capture failed (no apoParams in log)");
         MessageBoxW(nullptr, L"未能从 Gaming Suite 日志中找到曲线记录。\n\n"
-                            L"请先打开官方 Gaming Suite 并切换一次预设。",
+                            L"需在程序外操作：请先打开官方 Gaming Suite 并切换一次预设。",
                     L"EPOS Switch", MB_OK | MB_ICONINFORMATION);
       }
       break;
@@ -3784,6 +3785,14 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       StartEqSelfTest(g_hwnd);
       break;
     }
+    case eui2::ACT_OPEN_APO_CARD: {
+      g_app.page = eui2::PAGE_SETTINGS;
+      g_app.scroll.offset = 0;
+      g_app.contentOffset = 0;
+      g_apoScrollPending = true;
+      Log(L"sound: banner -> settings APO card");
+      break;
+    }
     case eui2::ACT_SAVE: {
       int n = (int)eposfx::LoadCustomPresets().size() + 1;
       eposfx::Preset np;
@@ -3830,10 +3839,10 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       } else {
         MessageBoxW(nullptr,
             g_app.english
-              ? L"No curve found in the Gaming Suite log.\n\nOpen the official Gaming Suite "
-                L"and switch a preset once, then try again."
+              ? L"No curve found in the Gaming Suite log.\n\nOutside this app, open the official "
+                L"Gaming Suite and switch a preset once, then try again."
               : L"未在 Gaming Suite 日志中找到曲线记录。\n\n"
-                L"请先打开官方 Gaming Suite 并切换一次预设，然后重试。",
+                L"需在程序外操作：请先打开官方 Gaming Suite 并切换一次预设，然后重试。",
             L"EPOS", MB_OK | MB_ICONINFORMATION);
       }
       break;
@@ -4060,8 +4069,8 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     case eui2::ACT_MIC_METERS: {
       if (!g_pipe.Ready()) {
         MessageBoxW(g_hwnd,
-            g_app.english ? L"Service not connected.\nClose the official Gaming Suite first."
-                          : L"服务未连接。\n请先关闭官方 Gaming Suite。",
+            g_app.english ? L"Service not connected.\nOutside this app, close the official Gaming Suite first."
+                          : L"服务未连接。\n需在程序外操作：请先关闭官方 Gaming Suite。",
             L"EPOS", MB_OK | MB_ICONINFORMATION);
         break;
       }
@@ -4617,7 +4626,7 @@ static void RunEqSelfTestWorker(std::array<double, 9> eq) {
     wchar_t b[220];
     swprintf(b, 220,
              L"设置曲线与实测差异过大（最大偏差 %.1f dB）：APO 没有作用到当前输出。"
-             L"常见原因：该输出没在 Equalizer APO Configurator 里勾选、配置被其他软件改写，或播放走了 WASAPI 独占模式。",
+             L"常见原因：该输出没在 Equalizer APO 的 Device Selector 里勾选（设置页卡片可一键打开）、配置被其他软件改写，或播放走了 WASAPI 独占模式。",
              maxDev);
     FinishEqTest(2, b);
   }
@@ -4653,8 +4662,8 @@ static void StartEqSelfTest(HWND hwnd) {
   if (!g_app.setApoEq) {
     g_app.eqTestVerdict = 3;
     g_app.eqTestDevMax = 0.0f;
-    g_app.eqTestMsg = g_app.T(L"通用输出 EQ 还没开启：请先到 设置 → 通用输出 EQ（Equalizer APO）打开开关。",
-                              L"Generic output EQ is off: turn it on in Settings → Generic output EQ (Equalizer APO) first.");
+    g_app.eqTestMsg = g_app.T(L"通用输出 EQ 还没开启：请先到 设置 → Equalizer APO 卡片点「启用通用输出 EQ」。",
+                              L"Generic output EQ is off: go to Settings → Equalizer APO card and click \"Enable generic EQ\" first.");
     g_app.apoOpen = true;
     g_app.apoMode = eui2::APO_MODE_EQTEST_RESULT;
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -4721,6 +4730,31 @@ static void HandleApoBtn(int id) {
     Log(L"apo: open config dir -> %ls", cd.c_str());
     break;
   }
+  case eui2::APO_B_DEVSEL: {
+    std::wstring err;
+    if (apoeq::RunDeviceSelector(err)) {
+      Log(L"apo: device selector launched (from modal)");
+      g_app.apoOpen = false;
+    } else {
+      Log(L"apo: device selector launch failed: %ls", err.c_str());
+      g_app.apoMode = eui2::APO_MODE_DSFAIL;
+      g_app.apoMsg = err;
+    }
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    break;
+  }
+  case eui2::APO_B_OPENINST: {
+    std::wstring dir = apoeq::InstallDir();
+    if (!dir.empty()) ::ShellExecuteW(nullptr, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    Log(L"apo: open install dir -> %ls", dir.c_str());
+    break;
+  }
+  case eui2::APO_B_OPENWINAPPS: {
+    // 程序外操作：打开 Windows「应用和功能」，由用户手动卸载 Equalizer APO
+    ::ShellExecuteW(nullptr, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL);
+    Log(L"apo: open Windows Apps list");
+    break;
+  }
   case eui2::APO_B_UNINSTALL: {
     Log(L"apo: uninstall confirmed -> launching official uninstaller");
     // 先停用本程序的桥接（清空 include），保证即使卸载向导取消也不会残留半吊子处理
@@ -4750,7 +4784,23 @@ static void HandleApoBtn(int id) {
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   switch (msg) {
-    case WM_PAINT: Repaint(hwnd); return 0;
+    case WM_PAINT: {
+      Repaint(hwnd);
+      // 从声音页桥接状态条跳过来：等设置页完成一次绘制（contentHeight 才是设置页的）后再滚动定位
+      if (g_apoScrollPending) {
+        g_apoScrollPending = false;
+        if (g_app.page == eui2::PAGE_SETTINGS) {
+          eui2::Layout L = eui2::ComputeLayout(g_app);
+          float target = (float)(L.setApoTitleY - L.viewY - L.padPx) + g_app.contentOffset;
+          float mx = eui2::MaxScroll(g_app);
+          if (target < 0) target = 0;
+          if (target > mx) target = mx;
+          g_app.contentOffset = target;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
+      return 0;
+    }
 
     case WM_ERASEBKGND: return 1;
 

@@ -58,7 +58,8 @@ enum {
     ACT_MIC_TEST,    // 麦克风输入测试 开/停
     ACT_HK_EDIT,     // 全局快捷键：录制新组合键（index = 第几项）
     ACT_HK_CLEAR,    // 全局快捷键：清除该项（index = 第几项）
-    ACT_EQ_TEST      // 通用输出模式：回环实测 EQ 是否生效
+    ACT_EQ_TEST,     // 通用输出模式：回环实测 EQ 是否生效
+    ACT_OPEN_APO_CARD // 点击声音页桥接状态条 → 跳到设置页 Equalizer APO 卡片
 };
 
 // 音量滑块 ID（命中测试返回，拖动由 WM_MOUSEMOVE 处理）
@@ -287,7 +288,10 @@ enum {
     APO_B_OPENCFG,             // 打开 Equalizer APO 配置目录
     APO_B_TEST_START,          // 开始自检
     APO_B_TEST_AGAIN,          // 重新自检
-    APO_B_UNINSTALL            // 确认卸载 Equalizer APO
+    APO_B_UNINSTALL,           // 确认卸载 Equalizer APO
+    APO_B_DEVSEL,              // 打开 Equalizer APO Device Selector
+    APO_B_OPENINST,            // 打开 Equalizer APO 安装目录
+    APO_B_OPENWINAPPS          // 打开 Windows「应用和功能」设置页
 };
 
 // 动作标识（CID_ACTION 用 action 字段区分）
@@ -837,11 +841,11 @@ inline RectF ApoModalCard(const AppState& st) {
     case APO_MODE_WRITEFAIL:      hh = 292; break;
     case APO_MODE_EQTEST_CONFIRM: hh = 270; break;
     case APO_MODE_EQTEST_RUN:     hh = 250; break;
-    case APO_MODE_EQTEST_RESULT:  hh = 500; break;
+    case APO_MODE_EQTEST_RESULT:  hh = (st.eqTestVerdict == 1 || st.eqTestVerdict == 2) ? 548 : 340; break;
     case APO_MODE_UNINSTALL_CONFIRM:  hh = 296; break;
     case APO_MODE_UNINSTALL_LAUNCHED: hh = 292; break;
     case APO_MODE_UNINSTALL_FAIL:     hh = 264; break;
-    case APO_MODE_DSFAIL:             hh = 280; break;
+    case APO_MODE_DSFAIL:             hh = 308; break;
     }
     REAL h = S(hh);
     return RectF((S(m.w) - w) * 0.5f, (S(m.h) - h) * 0.5f, w, h);
@@ -857,10 +861,15 @@ inline int ApoBtnIds(const AppState& st, int ids[3]) {
     case APO_MODE_WRITEFAIL:   ids[0] = APO_B_OK; ids[1] = APO_B_OPENCFG; return 2;
     case APO_MODE_EQTEST_CONFIRM: ids[0] = APO_B_TEST_START; ids[1] = APO_B_CANCEL; return 2;
     case APO_MODE_EQTEST_RUN:     ids[0] = APO_B_HIDE; return 1;
-    case APO_MODE_EQTEST_RESULT:  ids[0] = APO_B_TEST_AGAIN; ids[1] = APO_B_CANCEL; return 2;
+    case APO_MODE_EQTEST_RESULT:
+        ids[0] = APO_B_TEST_AGAIN;
+        // 判定为「未生效」时给一个直达按钮，不用再自己去翻设置页
+        if (st.eqTestVerdict == 2) { ids[1] = APO_B_DEVSEL; ids[2] = APO_B_CANCEL; return 3; }
+        ids[1] = APO_B_CANCEL; return 2;
     case APO_MODE_UNINSTALL_CONFIRM:  ids[0] = APO_B_UNINSTALL; ids[1] = APO_B_CANCEL; return 2;
     case APO_MODE_UNINSTALL_LAUNCHED: ids[0] = APO_B_OK; return 1;
-    case APO_MODE_UNINSTALL_FAIL:     ids[0] = APO_B_OK; return 1;
+    case APO_MODE_UNINSTALL_FAIL:     ids[0] = APO_B_OK; ids[1] = APO_B_OPENWINAPPS; return 2;
+    case APO_MODE_DSFAIL:             ids[0] = APO_B_OK; ids[1] = APO_B_OPENINST; return 2;
     default:                   ids[0] = APO_B_OK; return 1;
     }
 }
@@ -985,6 +994,15 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
     }
     case PAGE_SOUND: {
         const bool genericSound = !st.eposOnline;
+        // ---- 顶部桥接状态条：未生效 / 未开启时整条可点，直达设置页 Equalizer APO 卡片 ----
+        if (genericSound && !(st.setApoEq && st.apoHooked)) {
+            RectF bn((REAL)L.contentX, (REAL)L.apoBannerY, (REAL)L.contentW, (REAL)L.apoBannerH);
+            if (InRect(bn, p)) {
+                h.id = CID_ACTION;
+                h.action = ACT_OPEN_APO_CARD;
+                return h;
+            }
+        }
         // ---- 分段控件（EPOS 离线时不存在）----
         if (!genericSound) {
             int kinds[4] = { SEG_SURROUND, SEG_VOICE, SEG_DIRECT, SEG_NR };
