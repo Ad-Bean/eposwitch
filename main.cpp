@@ -3745,6 +3745,19 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       if (!cd.empty()) ::ShellExecuteW(nullptr, L"explore", cd.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
       break;
     }
+    case eui2::APO_M_DEVSEL: {
+      std::wstring err;
+      if (apoeq::RunDeviceSelector(err)) {
+        Log(L"apo: device selector launched");
+      } else {
+        Log(L"apo: device selector launch failed: %ls", err.c_str());
+        g_app.apoOpen = true;
+        g_app.apoMode = eui2::APO_MODE_DSFAIL;
+        g_app.apoMsg = err;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+      }
+      break;
+    }
     default: break;
     }
     break;

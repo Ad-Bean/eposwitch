@@ -640,8 +640,8 @@ inline void DrawSound(Graphics& g, AppState& st) {
                      outLabel);
         } else if (st.setApoEq) {
             swprintf(line, 512,
-                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 打开 Device Selector 勾选它并重启",
-                          L"Not applied: %ls is not enabled in Equalizer APO · tick it in Device Selector and reboot"),
+                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 到设置页「打开 Device Selector」勾选并重启",
+                          L"Not applied: %ls is not enabled in Equalizer APO · use \"Open Device Selector\" in Settings, tick it and reboot"),
                      outLabel);
         } else {
             wcscpy(line, st.T(L"未开启：到 设置 → Equalizer APO 卡片点「启用通用输出 EQ」",
@@ -1699,6 +1699,7 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
     const bool failMode = (st.apoMode == APO_MODE_DLFAIL || st.apoMode == APO_MODE_RUNFAIL ||
                            st.apoMode == APO_MODE_WRITEFAIL ||
                            st.apoMode == APO_MODE_UNINSTALL_FAIL ||
+                           st.apoMode == APO_MODE_DSFAIL ||
                            (eqRes && st.eqTestVerdict != 1));
     const wchar_t* title; const wchar_t* tag;
     switch (st.apoMode) {
@@ -1725,6 +1726,10 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
     case APO_MODE_WRITEFAIL:
         title = st.T(L"无法写入 Equalizer APO 配置", L"Could not write Equalizer APO config");
         tag   = st.T(L"已检测到 Equalizer APO", L"Equalizer APO was found");
+        break;
+    case APO_MODE_DSFAIL:
+        title = st.T(L"无法启动 Device Selector", L"Could not start Device Selector");
+        tag   = st.T(L"Equalizer APO 已安装", L"Equalizer APO is installed");
         break;
     case APO_MODE_EQTEST_CONFIRM:
         title = st.T(L"验证通用输出 EQ", L"Verify generic output EQ");
@@ -1884,6 +1889,14 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
         para(st.T(L"请手动找到该文件，右键「以管理员身份运行」。",
                   L"Find the file and run it as administrator (right-click → Run as administrator)."),
              bx, card.Y + S(204), bw, S(42), MakeF(S(11)), t.textDim);
+    } else if (st.apoMode == APO_MODE_DSFAIL) {
+        std::wstring msg = st.T(L"未能启动 Equalizer APO 的 DeviceSelector.exe：", L"Could not start Equalizer APO's DeviceSelector.exe: ");
+        msg += L"\n";
+        msg += st.apoMsg;
+        para(msg, bx, bodyTop, bw, S(92), MakeF(S(12)), t.text);
+        para(st.T(L"也可以从开始菜单打开 Equalizer APO 的 Device Selector，或在「打开配置目录」的上一级目录里运行 DeviceSelector.exe。",
+                  L"Alternatively open Equalizer APO's Device Selector from the Start menu, or run DeviceSelector.exe from the folder above the config directory."),
+             bx, card.Y + S(196), bw, S(46), MakeF(S(11)), t.textDim);
     } else if (st.apoMode == APO_MODE_UNINSTALL_CONFIRM) {
         para(st.T(L"将先停用本程序的通用输出 EQ（清空 eposwitch_eq.txt），然后启动官方 Equalizer APO 卸载程序。",
                   L"This first switches off our generic output EQ (clears eposwitch_eq.txt), then launches the official "
@@ -2201,10 +2214,10 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         {
             const wchar_t* l1; const wchar_t* l2;
             if (inst) {
-                l1 = st.T(L"9 段 EQ 桥接到非 EPOS 输出（Realtek / 蓝牙等），但该输出需已在 Equalizer APO Device Selector 中勾选；",
-                          L"Bridges the 9-band EQ to non-EPOS outputs (Realtek, Bluetooth...) that are enabled in the Equalizer APO Device Selector;");
-                l2 = st.T(L"EPOS 输出不经过它。停用或卸载后立即恢复直通，不影响 EPOS 功能。",
-                          L"EPOS output bypasses it. Disable or uninstall to restore passthrough; EPOS features keep working.");
+                l1 = st.T(L"9 段 EQ 桥接到非 EPOS 输出（Realtek / 蓝牙等）；每个输出都要先在 Device Selector 里勾选才会挂载，",
+                          L"Bridges the 9-band EQ to non-EPOS outputs (Realtek, Bluetooth...); each output must be ticked in Device Selector first,");
+                l2 = st.T(L"勾选后按提示重启。EPOS 输出不经过它，停用或卸载立即恢复直通。",
+                          L"then reboot if asked. EPOS output bypasses it; disable or uninstall to restore passthrough.");
             } else {
                 l1 = st.T(L"Equalizer APO 是可选的系统级音频处理组件，本程序不含驱动；不装不影响 EPOS 和其他功能。",
                           L"Equalizer APO is an optional system audio component; this app ships no driver.");
@@ -2216,7 +2229,7 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         }
         // 操作按钮（几何与命中同源：ApoManageButtons）
         {
-            RectF br[3]; int acts[3];
+            RectF br[4]; int acts[4];
             int n = ApoManageButtons(st, L, br, acts);
             for (int k = 0; k < n; k++) {
                 int act = acts[k];
@@ -2229,6 +2242,11 @@ inline void DrawSettings(Graphics& g, AppState& st) {
                     label = st.setApoEq ? st.T(L"停用通用输出 EQ", L"Disable generic EQ")
                                         : st.T(L"启用通用输出 EQ", L"Enable generic EQ");
                     primary = !st.setApoEq;
+                    break;
+                case APO_M_DEVSEL:
+                    label = st.T(L"打开 Device Selector", L"Open Device Selector");
+                    // 开关开着但当前输出未挂载：这是最该点的按钮，突出显示
+                    primary = (st.setApoEq && !st.apoHooked);
                     break;
                 case APO_M_UNINSTALL: label = st.T(L"卸载 Equalizer APO", L"Uninstall Equalizer APO"); break;
                 case APO_M_OPENCFG:   label = st.T(L"打开配置目录", L"Open config folder"); break;

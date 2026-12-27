@@ -470,15 +470,30 @@ inline bool ValidInstaller(const std::wstring& path) {
   return rd == 2 && hdr[0] == 'M' && hdr[1] == 'Z';
 }
 
-// 以管理员身份启动安装包（会弹 UAC）；失败返回 false。
-inline bool RunInstaller(const std::wstring& path, std::wstring& err) {
-  HINSTANCE h = ::ShellExecuteW(nullptr, L"runas", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-  if ((INT_PTR)h <= 32) {
-    wchar_t b[64]; swprintf(b, 64, L"ShellExecute 失败 (%ld)", (long)(INT_PTR)h);
+// 以管理员身份启动外部程序：先试 runas（弹 UAC）；某些受限环境会直接拒绝
+// runas（返回 5），这时退回 open —— 目标 exe 自带 requireAdministrator
+// manifest 时 open 同样会触发提权，最终效果一致。
+inline bool ShellExecElevated(const std::wstring& exe, const std::wstring& dir, std::wstring& err) {
+  auto run = [&](const wchar_t* verb) -> INT_PTR {
+    return (INT_PTR)::ShellExecuteW(nullptr, verb, exe.c_str(), nullptr,
+                                    dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
+  };
+  INT_PTR r = run(L"runas");
+  if (r <= 32) r = run(L"open");
+  if (r <= 32) {
+    wchar_t b[64]; swprintf(b, 64, L"ShellExecute 失败 (%ld)", (long)r);
     err = b;
     return false;
   }
   return true;
+}
+
+// 以管理员身份启动安装包（会弹 UAC）；失败返回 false。
+inline bool RunInstaller(const std::wstring& path, std::wstring& err) {
+  std::wstring dir;
+  size_t p = path.find_last_of(L"\\/");
+  if (p != std::wstring::npos) dir = path.substr(0, p);
+  return ShellExecElevated(path, dir, err);
 }
 
 // Equalizer APO 安装目录（config 的上一级）；找不到返回空
@@ -514,15 +529,28 @@ inline bool RunUninstaller(std::wstring& err) {
     err = L"未找到 Equalizer APO 的 Uninstall.exe（可能已被手动移除）";
     return false;
   }
+  return ShellExecElevated(u, InstallDir(), err);
+}
+
+// Equalizer APO 官方设备选择器（Device Selector）：勾选哪些输出端点挂载 APO。
+// 没在它里面勾选的端点（例如蓝牙耳机）不会加载 EqualizerAPO.dll，EQ 在该输出上不生效。
+inline std::wstring DeviceSelectorPath() {
   std::wstring dir = InstallDir();
-  HINSTANCE h = ::ShellExecuteW(nullptr, L"runas", u.c_str(), nullptr,
-                                dir.empty() ? nullptr : dir.c_str(), SW_SHOWNORMAL);
-  if ((INT_PTR)h <= 32) {
-    wchar_t b[64]; swprintf(b, 64, L"ShellExecute 失败 (%ld)", (long)(INT_PTR)h);
-    err = b;
+  if (dir.empty()) return L"";
+  std::wstring p = dir + L"\\DeviceSelector.exe";
+  return FileExists(p) ? p : L"";
+}
+
+// 以管理员身份启动 Device Selector（exe 自带 requireAdministrator，仍显式 runas）。
+inline bool RunDeviceSelector(std::wstring& err) {
+  std::wstring p = DeviceSelectorPath();
+  if (p.empty()) {
+    err = L"未找到 Equalizer APO 的 DeviceSelector.exe（可能已被手动移除）";
     return false;
   }
-  return true;
+  // 工作目录必须是安装目录：DeviceSelector 依赖相对路径找 Qt 插件，
+  // 从别处启动会报 "no Qt platform plugin could be initialized"。
+  return ShellExecElevated(p, InstallDir(), err);
 }
 
 inline bool OpenOfficialPage() {

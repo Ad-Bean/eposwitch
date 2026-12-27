@@ -44,8 +44,10 @@ executable, no installer, no driver, no runtime dependencies.
   Settings page manages it end to end: live status (not installed / installed / active),
   download-and-install (built in — fetches the official APO installer and launches it
   elevated, no restart of Windows was needed on the test machine), enable/disable,
-  uninstall (confirmation card, then launches the official uninstaller elevated) and
-  open config folder. It is fully pluggable: uninstalling Equalizer APO auto-disables
+  **Open Device Selector** (launches the official `DeviceSelector.exe` elevated so you
+  can tick output endpoints without leaving the app), uninstall (confirmation card,
+  then launches the official uninstaller elevated) and open config folder. It is fully
+  pluggable: uninstalling Equalizer APO auto-disables
   the bridge, and reinstalling brings the card back to "installed" so it can be enabled
   again. A loopback self-test plays nine test tones through the default output and
   measures the captured curve to tell you whether the EQ is actually in effect (and

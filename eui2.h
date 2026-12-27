@@ -253,6 +253,7 @@ enum {
 // 设置页 Equalizer APO 管理卡片上的按钮动作
 enum {
     APO_M_TOGGLE = 0,          // 启用 / 停用通用输出 EQ
+    APO_M_DEVSEL,              // 打开 Equalizer APO Device Selector
     APO_M_INSTALL,             // 下载并安装
     APO_M_UNINSTALL,           // 进入卸载确认
     APO_M_OPENPAGE,            // 打开官方下载页
@@ -272,7 +273,8 @@ enum {
     APO_MODE_EQTEST_RESULT,    // 自检结果：实测曲线 vs 设置曲线
     APO_MODE_UNINSTALL_CONFIRM,// 卸载确认：说明影响 + 确认/取消
     APO_MODE_UNINSTALL_LAUNCHED,// 已启动官方卸载程序
-    APO_MODE_UNINSTALL_FAIL    // 未能启动卸载程序
+    APO_MODE_UNINSTALL_FAIL,   // 未能启动卸载程序
+    APO_MODE_DSFAIL            // 未能启动 Device Selector
 };
 enum {
     APO_B_INSTALL = 0,         // 下载并安装
@@ -426,7 +428,7 @@ struct Layout {
 
     // 设置页
     int setY = 0, setRowH = 54, setN = 10;
-    int setApoTitleY = 0, setApoY = 0, setApoH = 158;   // Equalizer APO 管理卡片
+    int setApoTitleY = 0, setApoY = 0, setApoH = 196;   // Equalizer APO 管理卡片（两行按钮）
     int setLangTitleY = 0, setLangY = 0, setLangRowH = 38;
     int setHkTitleY = 0, setHkY = 0, setHkRowH = 38;
     int setInfoTitleY = 0, setInfoY = 0;
@@ -624,7 +626,7 @@ inline Layout ComputeLayout(const AppState& st) {
     // Equalizer APO 管理卡片（替代原来的第 11 个开关行）
     L.setApoTitleY = L.setY + L.setN * L.setRowH + SC(m.blockGap);
     L.setApoY = L.setApoTitleY + L.titleH;
-    L.setApoH = SC(158);
+    L.setApoH = SC(196);
     L.setLangTitleY = L.setApoY + L.setApoH + SC(m.blockGap);
     L.setLangRowH = SC(38);
     L.setLangY = L.setLangTitleY + L.titleH;
@@ -787,20 +789,31 @@ inline bool InRect(const RectF& r, POINT p) {
 // ---- 设置页 Equalizer APO 管理卡片按钮几何（绘制与命中测试共用） ----
 // 已安装：[启用/停用] [卸载 Equalizer APO] [打开配置目录]
 // 未安装：[下载并安装] [打开下载页]
-inline int ApoManageButtons(const AppState& st, const Layout& L, RectF out[3], int acts[3]) {
+inline int ApoManageButtons(const AppState& st, const Layout& L, RectF out[4], int acts[4]) {
     const Metrics& m = M();
     const int dd = m.dpi;
     auto S = [dd](int v) { return (REAL)MulDiv(v, dd, 96); };
     int n = 0;
-    if (st.apoInstalled) {
-        acts[n++] = APO_M_TOGGLE;
-        acts[n++] = APO_M_UNINSTALL;
-        acts[n++] = APO_M_OPENCFG;
-    } else {
-        acts[n++] = APO_M_INSTALL;
-        acts[n++] = APO_M_OPENPAGE;
-    }
     REAL pad = S(14), gap = S(8), bh = S(30);
+    if (st.apoInstalled) {
+        // 已安装：2×2 网格
+        //   [启用/停用通用输出 EQ] [打开 Device Selector]
+        //   [打开配置目录]          [卸载 Equalizer APO]
+        acts[n++] = APO_M_TOGGLE;
+        acts[n++] = APO_M_DEVSEL;
+        acts[n++] = APO_M_OPENCFG;
+        acts[n++] = APO_M_UNINSTALL;
+        REAL bw = ((REAL)L.contentW - pad * 2 - gap) * 0.5f;
+        REAL y0 = (REAL)L.setApoY + (REAL)L.setApoH - pad - bh * 2 - gap;
+        for (int k = 0; k < 4; k++) {
+            int r = k / 2, c = k % 2;
+            out[k] = RectF((REAL)L.contentX + pad + (REAL)c * (bw + gap),
+                           y0 + (REAL)r * (bh + gap), bw, bh);
+        }
+        return n;
+    }
+    acts[n++] = APO_M_INSTALL;
+    acts[n++] = APO_M_OPENPAGE;
     REAL bw = ((REAL)L.contentW - pad * 2 - gap * (n - 1)) / (REAL)n;
     REAL y = (REAL)L.setApoY + (REAL)L.setApoH - pad - bh;
     for (int k = 0; k < n; k++)
@@ -828,6 +841,7 @@ inline RectF ApoModalCard(const AppState& st) {
     case APO_MODE_UNINSTALL_CONFIRM:  hh = 296; break;
     case APO_MODE_UNINSTALL_LAUNCHED: hh = 292; break;
     case APO_MODE_UNINSTALL_FAIL:     hh = 264; break;
+    case APO_MODE_DSFAIL:             hh = 280; break;
     }
     REAL h = S(hh);
     return RectF((S(m.w) - w) * 0.5f, (S(m.h) - h) * 0.5f, w, h);
@@ -1202,7 +1216,7 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
         }
         // Equalizer APO 管理卡片按钮
         {
-            RectF br[3]; int acts[3];
+            RectF br[4]; int acts[4];
             int n = ApoManageButtons(st, L, br, acts);
             for (int k = 0; k < n; k++) {
                 if (InRect(br[k], p)) {
