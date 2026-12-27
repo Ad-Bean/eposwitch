@@ -613,11 +613,16 @@ inline void DrawSound(Graphics& g, AppState& st) {
 
     // ---- 通用输出模式：顶部说明当前 EQ 通过 Equalizer APO 作用于哪个设备 ----
     if (genericSound) {
+        // ★ 只有"开关开着 + 当前默认输出端点真的挂了 EAPO"才算已生效。
+        //   只勾了 Realtek 时，蓝牙耳机等没在 Device Selector 勾选的端点不会加载 APO DLL，
+        //   以前这里照样显示"已生效/作用于蓝牙"，是假的。
+        const bool hooked = st.apoHooked;
+        const bool active = st.setApoEq && hooked;
         RectF b((REAL)L.contentX, (REAL)L.apoBannerY, (REAL)L.contentW, (REAL)L.apoBannerH);
         FillRound(g, b, (REAL)10, t.surface);
-        StrokeRound(g, b, (REAL)10, st.setApoEq ? t.accent : t.warn, 1.0f);
+        StrokeRound(g, b, (REAL)10, active ? t.accent : t.warn, 1.0f);
         RectF bar(b.X + (REAL)S(14), b.Y + (REAL)S(12), (REAL)S(3), b.Height - (REAL)S(24));
-        FillRound(g, bar, (REAL)S(1.5f), st.setApoEq ? t.accent : t.warn);
+        FillRound(g, bar, (REAL)S(1.5f), active ? t.accent : t.warn);
         TextLeft(g, b.X + (REAL)S(28), b.Y + (REAL)S(10),
                  st.T(L"通用输出 EQ · Equalizer APO", L"Generic output EQ · Equalizer APO"),
                  MakeF(S(12), true), t.text);
@@ -626,29 +631,38 @@ inline void DrawSound(Graphics& g, AppState& st) {
             for (const auto& ep : *st.endpoints)
                 if (ep.id == st.currentOutputId) { outName = ep.name; break; }
         }
+        const wchar_t* outLabel = outName.empty() ? st.T(L"当前输出", L"current output") : outName.c_str();
         wchar_t line[512];
-        if (st.setApoEq) {
+        if (st.setApoEq && hooked) {
             swprintf(line, 512,
                      st.T(L"当前作用于 %ls · 所有应用全局生效，改预设 / 拖曲线即时写入",
                           L"Active on %ls · system-wide, preset and curve edits apply live"),
-                     outName.empty() ? st.T(L"当前输出", L"current output") : outName.c_str());
+                     outLabel);
+        } else if (st.setApoEq) {
+            swprintf(line, 512,
+                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 打开 Device Selector 勾选它并重启",
+                          L"Not applied: %ls is not enabled in Equalizer APO · tick it in Device Selector and reboot"),
+                     outLabel);
         } else {
-            wcscpy(line, st.T(L"未开启：请先到 设置 → 通用输出 EQ（Equalizer APO）打开开关",
-                              L"Off: turn on  Settings → Generic output EQ (Equalizer APO) first"));
+            wcscpy(line, st.T(L"未开启：到 设置 → Equalizer APO 卡片点「启用通用输出 EQ」",
+                              L"Off: open Settings → Equalizer APO card and click \"Enable generic EQ\""));
         }
         {
             StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
             sf.SetTrimming(StringTrimmingEllipsisCharacter); sf.SetFormatFlags(StringFormatFlagsNoWrap);
-            SolidBrush br(st.setApoEq ? t.textDim : t.warn);
+            Color lc = active ? t.textDim : t.warn;
+            SolidBrush br(lc);
             Font fLine = MakeF(S(11));
             g.DrawString(line, -1, &fLine,
-                         RectF(b.X + (REAL)S(28), b.Y + (REAL)S(30), b.Width - (REAL)S(104), (REAL)S(24)),
+                         RectF(b.X + (REAL)S(28), b.Y + (REAL)S(30), b.Width - (REAL)S(112), (REAL)S(24)),
                          &sf, &br);
         }
-        RectF pill(b.X + b.Width - (REAL)S(82), b.Y + (REAL)S(19), (REAL)S(64), (REAL)S(26));
-        FillRound(g, pill, (REAL)S(13), st.setApoEq ? t.accentSoft : Color(255, 0x3A, 0x2C, 0x1E));
-        TextCenter(g, pill, st.setApoEq ? st.T(L"已生效", L"Active") : st.T(L"未开启", L"Off"),
-                   MakeF(S(11), true), st.setApoEq ? t.accent : t.warn);
+        RectF pill(b.X + b.Width - (REAL)S(90), b.Y + (REAL)S(19), (REAL)S(74), (REAL)S(26));
+        FillRound(g, pill, (REAL)S(13), active ? t.accentSoft : Color(255, 0x3A, 0x2C, 0x1E));
+        const wchar_t* pillTxt = active ? st.T(L"已生效", L"Active")
+                               : (st.setApoEq ? st.T(L"未挂载", L"Not hooked")
+                                              : st.T(L"未开启", L"Off"));
+        TextCenter(g, pill, pillTxt, MakeF(S(11), true), active ? t.accent : t.warn);
     }
 
     Font fSec = MakeF(S(13), true);
@@ -2187,8 +2201,8 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         {
             const wchar_t* l1; const wchar_t* l2;
             if (inst) {
-                l1 = st.T(L"9 段扬声器 EQ 经 Equalizer APO 写入非 EPOS 输出（Realtek 等），改曲线/预设即时生效；",
-                          L"Your 9-band speaker EQ is bridged through Equalizer APO to non-EPOS outputs (Realtek etc.);");
+                l1 = st.T(L"9 段 EQ 桥接到非 EPOS 输出（Realtek / 蓝牙等），但该输出需已在 Equalizer APO Device Selector 中勾选；",
+                          L"Bridges the 9-band EQ to non-EPOS outputs (Realtek, Bluetooth...) that are enabled in the Equalizer APO Device Selector;");
                 l2 = st.T(L"EPOS 输出不经过它。停用或卸载后立即恢复直通，不影响 EPOS 功能。",
                           L"EPOS output bypasses it. Disable or uninstall to restore passthrough; EPOS features keep working.");
             } else {

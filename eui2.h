@@ -124,6 +124,7 @@ struct AppState {
     bool setRecAuto      = false; // 录音设备自动切换（EPOS 在线用耳机麦）
     bool setApoEq        = false; // 通用输出 EQ：经 Equalizer APO 作用于非 EPOS 输出
     bool apoInstalled    = false; // 运行时检测：Equalizer APO 是否已安装（main.cpp 定时器刷新）
+    bool apoHooked       = false; // 当前默认输出端点是否已在 Equalizer APO 中挂载 APO
 
     // Equalizer APO 引导 / 安装浮层（应用内模态卡片，不再用系统 MessageBox）
     bool         apoOpen = false;

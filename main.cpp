@@ -5668,6 +5668,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         g_app.captureEndpoints = &g_epc;
         g_app.currentOutputId = g_audio.DefaultId(eConsole);
         g_app.currentInputId  = g_audio.DefaultId(eConsole, true);
+        // 当前默认输出是否真的挂了 Equalizer APO（决定"已生效"徽标是否可信）
+        {
+          bool hk = apoeq::Installed() && apoeq::EndpointHasApo(g_app.currentOutputId);
+          if (hk != g_app.apoHooked) {
+            g_app.apoHooked = hk;
+            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+          }
+        }
         SyncApoEq();
         // 音量：从 Windows 端点读（拖动中不要覆盖，否则滑块会跳）
         if (g_volDrag < 0) {
@@ -5888,6 +5896,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   ReloadPresets();
   { AppSettings a = LoadSettings(); ApplySettings(a); }
   g_app.apoInstalled = apoeq::Installed();
+  g_app.currentOutputId = g_audio.DefaultId(eConsole);
+  g_app.apoHooked = apoeq::EndpointHasApo(g_app.currentOutputId);
   ApplyTopMost(g_app.setAlwaysOnTop);
 
   // EPOS 管道：GSUIPipe 只能有一个 server，官方 UI 开着时我们无法接管

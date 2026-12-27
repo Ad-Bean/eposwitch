@@ -42,6 +42,58 @@ inline bool Installed() {
   return !d.empty() && FileExists(d + L"\\config.txt");
 }
 
+// 当前输出端点是否真的挂上了 Equalizer APO。
+// 仅"已安装 + 打开了通用输出 EQ"不够：Equalizer APO 只会在 Device Selector 里
+// 勾选过的端点注册 APO（FxProperties 里写入 EqualizerAPO 的 Pre/Post-Mix CLSID），
+// 没勾的端点（例如只勾了 Realtek 时的蓝牙耳机）根本不会加载它的 DLL → EQ 不生效。
+// 这里直接读该端点 FxProperties，检查有没有 EqualizerAPO 1.4.2 的两个 APO CLSID。
+inline bool EndpointHasApo(const std::wstring& endpointId) {
+  // 端点 ID 形如 {0.0.0.00000000}.{c4b40648-...}，取最后一个 {GUID}
+  size_t a = endpointId.rfind(L'{');
+  size_t b = endpointId.rfind(L'}');
+  if (a == std::wstring::npos || b == std::wstring::npos || b <= a) return false;
+  std::wstring guid = endpointId.substr(a, b - a + 1);
+  std::wstring path = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\"
+                      + guid + L"\\FxProperties";
+  HKEY k = nullptr;
+  if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS)
+    return false;
+  static const wchar_t* kClsid[] = {
+      L"{EACD2258-FCAC-4FF4-B36D-419E924A6D79}",   // EqualizerAPO Pre-Mix Class
+      L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}",   // EqualizerAPO Post-Mix Class
+  };
+  auto hasClsid = [](const wchar_t* s, const wchar_t* c) {
+    size_t n = wcslen(c);
+    for (const wchar_t* p = s; *p; p++) if (_wcsnicmp(p, c, n) == 0) return true;
+    return false;
+  };
+  bool hit = false;
+  for (DWORD idx = 0; !hit; idx++) {
+    wchar_t name[256];
+    DWORD nameLen = 256, type = 0, cb = 0;
+    if (::RegEnumValueW(k, idx, name, &nameLen, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS)
+      break;
+    if (type != REG_SZ && type != REG_MULTI_SZ) continue;
+    if (cb == 0 || cb > 65536) continue;
+    std::vector<BYTE> buf(cb + 2, 0);
+    if (::RegQueryValueExW(k, name, nullptr, &type, buf.data(), &cb) != ERROR_SUCCESS) continue;
+    if (type != REG_SZ && type != REG_MULTI_SZ) continue;
+    const wchar_t* s = (const wchar_t*)buf.data();
+    size_t n = cb / sizeof(wchar_t);
+    // REG_SZ 单串；REG_MULTI_SZ 多串（以空串结尾）——逐个检查
+    size_t pos = 0;
+    while (pos < n && !hit) {
+      size_t len = wcsnlen(s + pos, n - pos);
+      if (len == 0) break;
+      for (const wchar_t* c : kClsid) if (hasClsid(s + pos, c)) { hit = true; break; }
+      pos += len + 1;
+      if (type == REG_SZ) break;
+    }
+  }
+  ::RegCloseKey(k);
+  return hit;
+}
+
 inline bool ReadAll(const std::wstring& path, std::string& out) {
   HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,

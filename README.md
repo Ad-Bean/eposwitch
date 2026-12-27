@@ -52,6 +52,12 @@ executable, no installer, no driver, no runtime dependencies.
   reports max deviation in dB). Off by default; disabling clears the include file. It
   only loads a single 9-band GraphicEQ per stream — a few biquads, no convolution,
   negligible CPU. The selected preset is saved and restored across restarts.
+  **Important:** Equalizer APO only loads into endpoints ticked in its *Device Selector*
+  (the APO is registered per endpoint). If the current default output (e.g. a Bluetooth
+  A2DP headphone) was not ticked there, the EQ does not take effect — the sound-page
+  banner detects this from the endpoint's FxProperties and shows "Not hooked / 未挂载"
+  with a hint to tick it in Device Selector and reboot. Prefer the stereo A2DP endpoint;
+  don't use the Hands-Free (HFP) telephony endpoint.
 - **Silent autostart** — the Windows Run entry is written as
   `"<path>\eposwitch.exe" --autostart`, so signing in starts the app straight in the
   tray with no window popup and no foreground steal (same industry habit as Electron's
