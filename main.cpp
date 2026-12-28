@@ -5921,6 +5921,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
       if (HWND prev = FindWindowW(L"EpoSwitchUI", nullptr))
         PostMessageW(prev, WM_APP_SHOW, 0, 0);
       CloseHandle(hOne);
+      // 先释放音频对象再 CoUninitialize：直接 uninit 后静态析构 release COM 会 access violation
+      g_audio.Shutdown();
       CoUninitialize();
       return 0;
     }
