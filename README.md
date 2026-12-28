@@ -40,33 +40,45 @@ executable, no installer, no driver, no runtime dependencies.
 - **Generic output EQ (Equalizer APO)** — for outputs that are not the EPOS headset
   (wired IEMs on the motherboard jack, speakers): the same 9-band speaker EQ is bridged
   into Equalizer APO through a managed `Include: eposwitch_eq.txt`, scoped with
-  `Device:` to the current default output. A dedicated **Equalizer APO card** on the
-  Settings page manages it end to end: live status (not installed / installed / active),
-  download-and-install (built in — fetches the official APO installer and launches it
-  elevated, no restart of Windows was needed on the test machine), enable/disable,
-  **Open Device Selector** (launches the official `DeviceSelector.exe` elevated so you
-  can tick output endpoints without leaving the app), uninstall (confirmation card,
-  then launches the official uninstaller elevated) and open config folder. It is fully
-  pluggable: uninstalling Equalizer APO auto-disables
-  the bridge, and reinstalling brings the card back to "installed" so it can be enabled
-  again. A loopback self-test plays nine test tones through the default output and
-  measures the captured curve to tell you whether the EQ is actually in effect (and
-  reports max deviation in dB). Off by default; disabling clears the include file. It
-  only loads a single 9-band GraphicEQ per stream — a few biquads, no convolution,
-  negligible CPU. The selected preset is saved and restored across restarts.
+  `Device:` to the current default output. It lives on its own **Equalizer** page in
+  the sidebar (no longer buried in Settings):
+  - status hero — not installed / off / **active on the current output** / **EPOS output
+    (handled by the headset DSP, APO bypassed)** / output not hooked, with the one
+    contextual next-step button;
+  - the 9-band curve and preset chips, shared with the Sound page and editable right
+    there (drag a band, pick a preset, reset to flat) — changes rewrite the APO config
+    live;
+  - **Outputs** — every playback endpoint with its real per-endpoint hook state
+    ("Hooked / Not hooked / Headset DSP"), read from each endpoint's `FxProperties`;
+  - **Equalizer APO management** — download-and-install (built in, fetches the official
+    APO installer and launches it elevated), enable/disable, **Open Device Selector**
+    (launches the official `DeviceSelector.exe` elevated so you can tick outputs without
+    leaving the app), open config folder, uninstall (confirmation card, then the
+    official uninstaller elevated). Fully pluggable: uninstalling auto-disables the
+    bridge, reinstalling brings the card back to "installed".
+  A loopback self-test plays nine test tones through the default output and measures
+  the captured curve to tell you whether the EQ is actually in effect (and reports max
+  deviation in dB). Off by default; disabling clears the include file. It only loads a
+  single 9-band GraphicEQ per stream — a few biquads, no convolution, negligible CPU.
+  The selected preset is saved and restored across restarts.
   **Important:** Equalizer APO only loads into endpoints ticked in its *Device Selector*
   (the APO is registered per endpoint). If the current default output (e.g. a Bluetooth
   A2DP headphone) was not ticked there, the EQ does not take effect — the sound-page
   banner detects this from the endpoint's FxProperties and shows "Not hooked / 未挂载"
   with a hint to tick it in Device Selector and reboot; clicking that banner jumps
-  straight to the Equalizer APO card in Settings. Prefer the stereo A2DP endpoint;
-  don't use the Hands-Free (HFP) telephony endpoint.
-- **Silent autostart** — the Windows Run entry is written as
-  `"<path>\eposwitch.exe" --autostart`, so signing in starts the app straight in the
-  tray with no window popup and no foreground steal (same industry habit as Electron's
-  `openAsHidden` / `--minimized` flags). Clicking the tray icon brings the window up as
-  usual. `--silent` and `--minimized` do the same when launched manually from a shortcut.
-  The Settings row label reflects this ("Start silently in the tray after you sign in").
+  straight to the Equalizer page. Prefer the stereo A2DP endpoint; don't use the
+  Hands-Free (HFP) telephony endpoint. When the EPOS headset is the active output,
+  the Equalizer page explains that its EQ is executed by the headset DSP and that
+  APO takes over automatically for hooked non-EPOS outputs.
+- **Autostart & silent start (two separate options)** — `Launch at sign-in` writes the
+  Windows Run entry `"<path>\eposwitch.exe" --autostart`; the separate `Silent start`
+  option (`silent_start`, on by default) decides whether a launch stays in the tray
+  with no window popup / no foreground steal (`--silent` / `--minimized` on a shortcut
+  still force it). Turning off `Launch at sign-in` keeps the silent behaviour for manual
+  launches; turning off `Silent start` makes sign-in show the window. Clicking the tray
+  icon always brings the window up. The app is single-instance: launching it again
+  while it sits in the tray (e.g. double-clicking the exe) brings the existing window
+  to the front instead of starting a second hidden process.
 - **Per-app EQ presets** — rules like `cs2.exe = ESPORT` automatically switch presets
   when a game comes to the foreground (editable in-app, stored in `profiles.txt`).
 - **Live ANC state** — reads the headset's ANC on/off through the dongle's vendor HID

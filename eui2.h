@@ -18,6 +18,7 @@ namespace eui2 {
 enum Page {
     PAGE_OVERVIEW = 0,
     PAGE_SOUND,
+    PAGE_EQ,          // 均衡器 · Equalizer APO（独立页，原设置页卡片）
     PAGE_MIC,
     PAGE_DEVICES,
     PAGE_MIXER,
@@ -118,6 +119,7 @@ struct AppState {
     bool setAutoRestore  = true;  // 耳机重连后切回输出
     bool setAppPreset    = true;  // 按前台应用自动切预设
     bool setAutostart    = false; // 开机自动启动
+    bool setSilentStart  = true;  // 静默启动：启动时不显示窗口，只驻留托盘（与开机自启独立）
     bool setCloseToTray  = true;  // 关闭按钮收进托盘（否则直接退出）
     bool setHotkeys      = true;  // 启用全局快捷键
     bool setVolOsd       = false; // 音量 OSD 浮层（Windows 自带，默认关）
@@ -126,6 +128,7 @@ struct AppState {
     bool setApoEq        = false; // 通用输出 EQ：经 Equalizer APO 作用于非 EPOS 输出
     bool apoInstalled    = false; // 运行时检测：Equalizer APO 是否已安装（main.cpp 定时器刷新）
     bool apoHooked       = false; // 当前默认输出端点是否已在 Equalizer APO 中挂载 APO
+    std::vector<char> epHooked;   // 每个输出端点的挂载状态（与 *endpoints 同序；1=已挂载）
 
     // Equalizer APO 引导 / 安装浮层（应用内模态卡片，不再用系统 MessageBox）
     bool         apoOpen = false;
@@ -261,6 +264,22 @@ enum {
     APO_M_OPENCFG              // 打开配置目录
 };
 
+// 均衡器页辅助：当前默认输出是否 EPOS 耳机；Hero 主按钮动作
+// （>=0 = APO_M_* 管理动作；-2 = 验证 EQ（ACT_EQ_TEST）；-1 = 不显示按钮）
+inline bool CurrentOutputIsEpos(const AppState& st) {
+    if (!st.endpoints) return false;
+    for (const auto& ep : *st.endpoints)
+        if (ep.id == st.currentOutputId) return ep.kind == KIND_EPOS;
+    return false;
+}
+inline int EqpHeroCta(const AppState& st) {
+    if (!st.apoInstalled) return APO_M_INSTALL;
+    if (!st.setApoEq) return APO_M_TOGGLE;
+    if (st.apoHooked) return -2;
+    if (!CurrentOutputIsEpos(st)) return APO_M_DEVSEL;
+    return -1;
+}
+
 // Equalizer APO 引导浮层：模式与按钮动作
 enum {
     APO_MODE_INSTALL = 0,      // 未安装：介绍 + 下载并安装 / 打开下载页 / 取消
@@ -317,7 +336,8 @@ struct NavDef { const wchar_t* zh; const wchar_t* en; int page; int icon; bool e
 inline const NavDef* Navs() {
     static const NavDef n[] = {
         { L"总览",     L"Overview",   PAGE_OVERVIEW,  1, false },  // ICON_HEADSET
-        { L"声音",     L"Sound",      PAGE_SOUND,     9, false },  // ICON_EQ（无线/通用输出都可调 EQ）
+        { L"声音",     L"Sound",      PAGE_SOUND,     6, false },  // ICON_MUSIC
+        { L"均衡器",   L"Equalizer",  PAGE_EQ,        9, false },  // ICON_EQ · Equalizer APO 通用输出 EQ
         { L"麦克风",   L"Microphone", PAGE_MIC,       3, true  },  // ICON_MIC
         { L"设备",     L"Devices",    PAGE_DEVICES,   2, false },  // ICON_SPEAKER
         { L"混音器",   L"Mixer",      PAGE_MIXER,     7, false },  // ICON_VOLUME
@@ -327,9 +347,10 @@ inline const NavDef* Navs() {
     };
     return n;
 }
-inline int NavCount() { return 8; }
+inline int NavCount() { return 9; }
 inline bool PageNeedsEpos(int page) {
-    return page == PAGE_SOUND || page == PAGE_MIC || page == PAGE_FIRMWARE;
+    // 声音页在 EPOS 离线时也保留（通用输出 EQ 可调），只有麦克风 / 固件是 EPOS 专属
+    return page == PAGE_MIC || page == PAGE_FIRMWARE;
 }
 
 // ---- 动态导航助手（绘制 / 命中 / 点击分发共用）----
@@ -409,6 +430,17 @@ struct Layout {
     int sldY = 0;                  // 数值滑块第一行
     int btnY = 0;                  // 底部按钮
 
+    // 均衡器页（Equalizer APO）
+    int eqpHeroY = 0, eqpHeroH = 0;
+    int eqpHeroBtnX = 0, eqpHeroBtnY = 0, eqpHeroBtnW = 0, eqpHeroBtnH = 0;
+    int eqpCurveTitleY = 0, eqpCurveY = 0, eqpCurveH = 0;
+    int eqpChipY = 0, eqpChipH = 28, eqpChipGap = 8, eqpChipCols = 4;
+    int eqpPlotY = 0, eqpPlotH = 0;
+    int eqpActY = 0;
+    int eqpOutTitleY = 0, eqpOutY = 0, eqpOutH = 0, eqpOutHdrH = 36, eqpHOutRowH = 42, eqpOutN = 0;
+    int eqpMgrTitleY = 0, eqpMgrY = 0, eqpMgrH = 0;
+    int eqpEndY = 0;
+
     // 麦克风页
     int micPresetY = 0, micPresetH = 26;   // EQ 预设 chips 行
     int micEqY = 0, micEqH = 150;
@@ -431,8 +463,7 @@ struct Layout {
     int appPickY = 0, appPickH = 0, appPickItemH = 0;
 
     // 设置页
-    int setY = 0, setRowH = 54, setN = 10;
-    int setApoTitleY = 0, setApoY = 0, setApoH = 196;   // Equalizer APO 管理卡片（两行按钮）
+    int setY = 0, setRowH = 54, setN = 11;
     int setLangTitleY = 0, setLangY = 0, setLangRowH = 38;
     int setHkTitleY = 0, setHkY = 0, setHkRowH = 38;
     int setInfoTitleY = 0, setInfoY = 0;
@@ -584,6 +615,54 @@ inline Layout ComputeLayout(const AppState& st) {
 
     L.btnY = y;
 
+    // ---- 均衡器页（Equalizer APO）----
+    {
+        int qy = L.viewY + pad - L.scroll;
+        const int gapQ = SC(m.blockGap);
+        // Hero 状态卡
+        L.eqpHeroY = qy;
+        L.eqpHeroH = SC(148);
+        L.eqpHeroBtnW = SC(178); L.eqpHeroBtnH = SC(32);
+        L.eqpHeroBtnX = L.contentX + L.contentW - SC(16) - L.eqpHeroBtnW;
+        L.eqpHeroBtnY = L.eqpHeroY + L.eqpHeroH - SC(14) - L.eqpHeroBtnH;
+        qy += L.eqpHeroH + gapQ;
+        // 均衡曲线卡（预设 chips + 9 段曲线）
+        L.eqpCurveTitleY = qy; qy += L.titleH;
+        L.eqpCurveY = qy;
+        L.eqpChipH = SC(28);
+        L.eqpChipGap = SC(8);
+        L.eqpChipCols = 4;
+        int nRowsP = (nP + L.eqpChipCols - 1) / L.eqpChipCols;
+        if (nRowsP < 1) nRowsP = 1;
+        L.eqpChipY = L.eqpCurveY + SC(12);
+        int chipsH = nRowsP * L.eqpChipH + (nRowsP - 1) * L.eqpChipGap;
+        L.eqpPlotY = L.eqpChipY + chipsH + SC(14);
+        L.eqpPlotH = SC(112);
+        L.eqpCurveH = (L.eqpPlotY - L.eqpCurveY) + L.eqpPlotH + SC(26);
+        qy += L.eqpCurveH + SC(10);
+        // 曲线操作按钮（保存为预设 / 清除均衡 / 验证 EQ）
+        L.eqpActY = qy; qy += SC(m.btnH) + gapQ;
+        // 作用输出列表
+        L.eqpOutTitleY = qy; qy += L.titleH;
+        L.eqpOutHdrH = SC(36);
+        L.eqpHOutRowH = SC(42);
+        int nOut = 0;
+        if (st.endpoints)
+            for (const auto& ep : *st.endpoints)
+                if (ep.kind != KIND_EXCLUDED) nOut++;
+        if (nOut < 1) nOut = 1;
+        L.eqpOutN = nOut;
+        L.eqpOutY = qy;
+        L.eqpOutH = L.eqpOutHdrH + nOut * L.eqpHOutRowH + SC(8);
+        qy += L.eqpOutH + gapQ;
+        // 管理卡片
+        L.eqpMgrTitleY = qy; qy += L.titleH;
+        L.eqpMgrY = qy;
+        L.eqpMgrH = st.apoInstalled ? SC(160) : SC(124);
+        qy += L.eqpMgrH + gapQ;
+        L.eqpEndY = qy;
+    }
+
     // ---- 麦克风页 ----
     int my = L.viewY + pad - L.scroll;
     L.micPresetY = my + L.titleH;                  // 预设 chips（在 EQ 卡片上方）
@@ -626,12 +705,8 @@ inline Layout ComputeLayout(const AppState& st) {
     // 绘制与命中都必须走这几个 y，别在页面里自己加偏移。
     L.setY = L.viewY + pad - L.scroll + L.titleH;
     L.setRowH = SC(54);
-    L.setN = 10;
-    // Equalizer APO 管理卡片（替代原来的第 11 个开关行）
-    L.setApoTitleY = L.setY + L.setN * L.setRowH + SC(m.blockGap);
-    L.setApoY = L.setApoTitleY + L.titleH;
-    L.setApoH = SC(196);
-    L.setLangTitleY = L.setApoY + L.setApoH + SC(m.blockGap);
+    L.setN = 11;
+    L.setLangTitleY = L.setY + L.setN * L.setRowH + SC(m.blockGap);
     L.setLangRowH = SC(38);
     L.setLangY = L.setLangTitleY + L.titleH;
     L.setHkTitleY = L.setLangY + 2 * L.setLangRowH + SC(m.blockGap);
@@ -794,6 +869,7 @@ inline bool InRect(const RectF& r, POINT p) {
 // 已安装：[启用/停用] [卸载 Equalizer APO] [打开配置目录]
 // 未安装：[下载并安装] [打开下载页]
 inline int ApoManageButtons(const AppState& st, const Layout& L, RectF out[4], int acts[4]) {
+    // 用于均衡器页的「管理」卡片（原设置页卡片迁来）
     const Metrics& m = M();
     const int dd = m.dpi;
     auto S = [dd](int v) { return (REAL)MulDiv(v, dd, 96); };
@@ -808,7 +884,7 @@ inline int ApoManageButtons(const AppState& st, const Layout& L, RectF out[4], i
         acts[n++] = APO_M_OPENCFG;
         acts[n++] = APO_M_UNINSTALL;
         REAL bw = ((REAL)L.contentW - pad * 2 - gap) * 0.5f;
-        REAL y0 = (REAL)L.setApoY + (REAL)L.setApoH - pad - bh * 2 - gap;
+        REAL y0 = (REAL)L.eqpMgrY + (REAL)L.eqpMgrH - pad - bh * 2 - gap;
         for (int k = 0; k < 4; k++) {
             int r = k / 2, c = k % 2;
             out[k] = RectF((REAL)L.contentX + pad + (REAL)c * (bw + gap),
@@ -819,7 +895,7 @@ inline int ApoManageButtons(const AppState& st, const Layout& L, RectF out[4], i
     acts[n++] = APO_M_INSTALL;
     acts[n++] = APO_M_OPENPAGE;
     REAL bw = ((REAL)L.contentW - pad * 2 - gap * (n - 1)) / (REAL)n;
-    REAL y = (REAL)L.setApoY + (REAL)L.setApoH - pad - bh;
+    REAL y = (REAL)L.eqpMgrY + (REAL)L.eqpMgrH - pad - bh;
     for (int k = 0; k < n; k++)
         out[k] = RectF((REAL)L.contentX + pad + (REAL)k * (bw + gap), y, bw, bh);
     return n;
@@ -1082,6 +1158,64 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
         }
         return h;
     }
+    case PAGE_EQ: {
+        // Hero 主按钮
+        int cta = EqpHeroCta(st);
+        if (cta != -1) {
+            RectF hb((REAL)L.eqpHeroBtnX, (REAL)L.eqpHeroBtnY, (REAL)L.eqpHeroBtnW, (REAL)L.eqpHeroBtnH);
+            if (InRect(hb, p)) {
+                if (cta == -2) { h.id = CID_ACTION; h.action = ACT_EQ_TEST; }
+                else { h.id = CID_APO_MANAGE; h.index = cta; }
+                return h;
+            }
+        }
+        // 预设 chips（4 列）
+        {
+            int n = PresetCount(st);
+            int cols = L.eqpChipCols;
+            REAL gap = (REAL)L.eqpChipGap;
+            REAL cw = ((REAL)L.contentW - SC2(28) - gap * (cols - 1)) / (REAL)cols;
+            for (int i = 0; i < n; i++) {
+                int r = i / cols, c = i % cols;
+                RectF cr((REAL)L.contentX + SC2(14) + (REAL)c * (cw + gap),
+                         (REAL)L.eqpChipY + (REAL)r * (L.eqpChipH + L.eqpChipGap), cw, (REAL)L.eqpChipH);
+                if (InRect(cr, p)) { h.id = CID_PRESET_BASE; h.index = i; return h; }
+            }
+        }
+        // 曲线频段（与 DrawEqPage 的绘图区一致）
+        {
+            REAL plotX = (REAL)L.contentX + SC2(40);
+            REAL plotW = (REAL)L.contentW - SC2(56);
+            REAL bandW = plotW / 9.0f;
+            if (p.y >= L.eqpPlotY - SC2(6) && p.y <= L.eqpPlotY + L.eqpPlotH + SC2(6)) {
+                for (int b = 0; b < 9; b++) {
+                    REAL x0 = plotX + bandW * (REAL)b, x1 = x0 + bandW;
+                    if ((REAL)p.x >= x0 && (REAL)p.x < x1) {
+                        h.id = CID_EQ_BASE; h.index = b; return h;
+                    }
+                }
+            }
+        }
+        // 三按钮行
+        {
+            int gap = SC2(10);
+            int bw = (L.contentW - 2 * gap) / 3;
+            int acts[3] = { ACT_SAVE, ACT_CLEAR_EQ, ACT_EQ_TEST };
+            for (int k = 0; k < 3; k++) {
+                RectF bk((REAL)(L.contentX + k * (bw + gap)), (REAL)L.eqpActY, (REAL)bw, (REAL)SC2(m.btnH));
+                if (InRect(bk, p)) { h.id = CID_ACTION; h.action = acts[k]; return h; }
+            }
+        }
+        // 管理卡片按钮
+        {
+            RectF br[4]; int acts[4];
+            int n = ApoManageButtons(st, L, br, acts);
+            for (int k = 0; k < n; k++) {
+                if (InRect(br[k], p)) { h.id = CID_APO_MANAGE; h.index = acts[k]; return h; }
+            }
+        }
+        return h;
+    }
     case PAGE_MIC: {
         // 输入测试开关按钮（卡片右上角）
         {
@@ -1230,18 +1364,6 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
                 h.action = ACT_SET_TOGGLE;
                 h.index = k;
                 return h;
-            }
-        }
-        // Equalizer APO 管理卡片按钮
-        {
-            RectF br[4]; int acts[4];
-            int n = ApoManageButtons(st, L, br, acts);
-            for (int k = 0; k < n; k++) {
-                if (InRect(br[k], p)) {
-                    h.id = CID_APO_MANAGE;
-                    h.index = acts[k];
-                    return h;
-                }
             }
         }
         // 界面语言：整行列表（点哪行就是哪种语言）

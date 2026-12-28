@@ -640,12 +640,12 @@ inline void DrawSound(Graphics& g, AppState& st) {
                      outLabel);
         } else if (st.setApoEq) {
             swprintf(line, 512,
-                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 点此直达设置页，打开 Device Selector 勾选并重启",
-                          L"Not applied: %ls is not enabled in Equalizer APO · click for Settings → Open Device Selector, tick it and reboot"),
+                     st.T(L"未生效：%ls 未在 Equalizer APO 中启用 · 点此前往均衡器页，打开 Device Selector 勾选并重启",
+                          L"Not applied: %ls is not enabled in Equalizer APO · click for the Equalizer page → Open Device Selector, tick it and reboot"),
                      outLabel);
         } else {
-            wcscpy(line, st.T(L"未开启：点此直达设置页的 Equalizer APO 卡片，启用通用输出 EQ",
-                              L"Off: click to open Settings → Equalizer APO card and enable generic EQ"));
+            wcscpy(line, st.T(L"未开启：点此前往均衡器页，启用通用输出 EQ",
+                              L"Off: click to open the Equalizer page and enable generic EQ"));
         }
         {
             StringFormat sf; sf.SetAlignment(StringAlignmentNear); sf.SetLineAlignment(StringAlignmentCenter);
@@ -1863,8 +1863,8 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             st.T(L"在安装向导的 Configurator / Device Selector 里勾选输出设备，例如 Speakers (Realtek(R) Audio)",
                  L"Tick your output device in the installer's Configurator / Device Selector, e.g. Speakers (Realtek(R) Audio)"),
             st.T(L"完成安装（多数机器无需重启；如向导提示重启则重启）", L"Finish the install (usually no reboot needed; reboot if the wizard asks)"),
-            st.T(L"回到本程序设置页的 Equalizer APO 卡片，点「启用通用输出 EQ」",
-                 L"Come back to the Equalizer APO card in Settings and click \"Enable generic EQ\""),
+            st.T(L"回到本程序的「均衡器」页，点「启用通用输出 EQ」",
+                 L"Come back to the Equalizer page and click \"Enable generic EQ\""),
         };
         for (int i = 0; i < 3; i++) {
             REAL ry = card.Y + S(124) + (REAL)i * S(42);
@@ -2050,8 +2050,8 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
             }
         } else {
             // 原因已在上方状态条里（vsub = eqTestMsg），这里不再重复，只给下一步
-            para(st.T(L"提示：确认设置页「Equalizer APO · 通用输出 EQ」已开启、默认输出正是要测的那台设备，且该设备已在 Device Selector 里勾选（设置页卡片有「打开 Device Selector」按钮）。",
-                      L"Tips: make sure Generic output EQ is enabled in Settings, the default output is the device under test, and it is ticked in the Equalizer APO Device Selector (the Settings card has an \"Open Device Selector\" button)."),
+            para(st.T(L"提示：确认「均衡器」页顶部显示「通用输出 EQ 已生效」、默认输出正是要测的那台设备，且该设备已在 Device Selector 里勾选（管理卡片有「打开 Device Selector」按钮）。",
+                      L"Tips: make sure the Equalizer page shows \"Generic output EQ is active\", the default output is the device under test, and it is ticked in the Device Selector (the management card has an \"Open Device Selector\" button)."),
                  bx, card.Y + S(146), bw, S(70), MakeF(S(11)), t.textDim);
         }
     } else { // WRITEFAIL
@@ -2102,6 +2102,354 @@ inline void DrawApoModal(Graphics& g, AppState& st) {
     }
 }
 
+// ---------------- 均衡器页（Equalizer APO） ----------------
+inline void DrawEqPage(Graphics& g, AppState& st) {
+    const Metrics& m = M();
+    const int dd = m.dpi;
+    auto S = [dd](int v) { return MulDiv(v, dd, 96); };
+    const Theme& t = eui::T();
+    Layout L = ComputeLayout(st);
+    Font fSec = MakeF(S(13), true);
+
+    auto para = [&](const std::wstring& txt, REAL x, REAL y, REAL w, REAL h, const Font& f, const Color& c) {
+        if (txt.empty()) return;
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentNear);
+        sf.SetLineAlignment(StringAlignmentNear);
+        sf.SetTrimming(StringTrimmingNone);
+        SolidBrush b(c);
+        g.DrawString(txt.c_str(), -1, &f, RectF(x, y, w, h), &sf, &b);
+    };
+
+    // 当前默认输出名 / 状态
+    std::wstring curName;
+    if (st.endpoints)
+        for (const auto& ep : *st.endpoints)
+            if (ep.id == st.currentOutputId) { curName = ep.name; break; }
+    const bool curEpos = CurrentOutputIsEpos(st);
+    const bool inst = st.apoInstalled;
+    const bool hooked = st.apoHooked;
+    int state = 4;
+    if (!inst) state = 0;
+    else if (!st.setApoEq) state = 1;
+    else if (hooked) state = 2;
+    else if (curEpos) state = 3;
+
+    const Color stateCol = (state == 2 || state == 3) ? t.accent : (state == 1 ? t.textDim : t.warn);
+
+    // ---- Hero 状态卡 ----
+    {
+        RectF card((REAL)L.contentX, (REAL)L.eqpHeroY, (REAL)L.contentW, (REAL)L.eqpHeroH);
+        FillRound(g, card, (REAL)10, t.surface);
+        StrokeRound(g, card, (REAL)10, stateCol, 1.0f);
+        RectF bar(card.X + (REAL)S(14), card.Y + (REAL)S(14), (REAL)S(3), card.Height - (REAL)S(28));
+        FillRound(g, bar, (REAL)S(1.5f), stateCol);
+
+        const wchar_t* title = L"";
+        std::wstring desc;
+        switch (state) {
+        case 0:
+            title = st.T(L"Equalizer APO 未安装", L"Equalizer APO is not installed");
+            desc = st.T(L"Equalizer APO 是免费开源的系统级音频处理组件。安装并启用后，本程序会把「声音」页的 9 段 EQ 曲线应用到有线耳机、蓝牙耳机、主板声卡等非 EPOS 输出，对所有应用生效。",
+                        L"Equalizer APO is a free, open-source system audio processor. Once installed and enabled, this app bridges the 9-band EQ curve from the Sound page to non-EPOS outputs (wired, Bluetooth, motherboard audio) for all apps.");
+            break;
+        case 1:
+            title = st.T(L"通用输出 EQ 未启用", L"Generic output EQ is off");
+            desc = st.T(L"Equalizer APO 已安装。启用后，「声音」页的 9 段 EQ 曲线会自动应用到当前默认输出（非 EPOS 输出）；EPOS 耳机始终由耳机 DSP 处理，不经过 APO。",
+                        L"Equalizer APO is installed. When enabled, the 9-band EQ curve from the Sound page is applied to the current default output (non-EPOS). The EPOS headset always uses its own DSP and bypasses APO.");
+            break;
+        case 2:
+            title = st.T(L"通用输出 EQ 已生效", L"Generic output EQ is active");
+            desc = st.T(L"Equalizer APO 正在当前输出上实时处理所有应用的声音。曲线与「声音」页共用：切换预设或拖动曲线会立即重写配置，无需重启。",
+                        L"Equalizer APO is processing all system audio on the current output. The curve is shared with the Sound page: changing presets or dragging bands rewrites the config live, no reboot needed.");
+            break;
+        case 3:
+            title = st.T(L"由 EPOS 耳机处理 · 不经过 APO", L"Handled by the EPOS headset · APO bypassed");
+            desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。同一份 9 段曲线会在你切换到下面已挂载的输出（如主板声卡 / 蓝牙）时由 APO 自动接管。",
+                        L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. The same 9-band curve is applied by APO as soon as you switch to a hooked output below (motherboard audio / Bluetooth).");
+            break;
+        default:
+            title = st.T(L"当前输出未挂载 APO", L"Current output is not hooked by APO");
+            desc = st.T(L"当前默认输出尚未在 Equalizer APO 中挂载，曲线暂时没有作用到它。点右侧「打开 Device Selector」勾选这个输出（按提示重启 Windows），回来即可生效。",
+                        L"The current default output is not hooked in Equalizer APO, so the curve does nothing on it yet. Click \"Open Device Selector\", tick this output (reboot if asked), then come back.");
+            break;
+        }
+        TextLeft(g, card.X + (REAL)S(30), card.Y + (REAL)S(11), title, MakeF(S(14), true), t.text);
+        para(desc, card.X + (REAL)S(30), card.Y + (REAL)S(40), card.Width - (REAL)S(46), (REAL)S(58),
+             MakeF(S(11)), t.textDim);
+
+        // 底部左：当前默认输出
+        std::wstring curLine = std::wstring(st.T(L"当前默认输出：", L"Current output: ")) +
+                               (curName.empty() ? st.T(L"（未检测到）", L"(none)") : curName);
+        TextLeftVC(g, RectF(card.X + (REAL)S(30), (REAL)L.eqpHeroBtnY,
+                            card.Width - (REAL)S(46) - (REAL)L.eqpHeroBtnW - (REAL)S(12), (REAL)L.eqpHeroBtnH),
+                   curLine.c_str(), MakeF(S(11)), t.textFaint, S(0));
+
+        // 底部右：上下文主按钮
+        int cta = EqpHeroCta(st);
+        if (cta != -1) {
+            RectF hb((REAL)L.eqpHeroBtnX, (REAL)L.eqpHeroBtnY, (REAL)L.eqpHeroBtnW, (REAL)L.eqpHeroBtnH);
+            bool hov = (cta == -2) ? (st.hoverId == CID_ACTION && st.actionHint == ACT_EQ_TEST)
+                                   : (st.hoverId == CID_APO_MANAGE && st.hoverIndex == cta);
+            const wchar_t* lbl = cta == APO_M_INSTALL ? st.T(L"下载并安装", L"Download & install")
+                               : cta == APO_M_TOGGLE  ? st.T(L"启用通用输出 EQ", L"Enable generic EQ")
+                               : cta == APO_M_DEVSEL  ? st.T(L"打开 Device Selector", L"Open Device Selector")
+                                                      : st.T(L"验证 EQ 生效", L"Verify EQ");
+            FillRound(g, hb, (REAL)8, hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent);
+            TextCenter(g, hb, lbl, MakeF(S(12), true), Color(255, 255, 255, 255));
+        }
+    }
+
+    // ---- 均衡曲线（9 段，可拖动；与声音页共用同一份 speakerEq）----
+    SectionTitle(g, (REAL)L.contentX, (REAL)(L.eqpCurveTitleY + S(4)),
+                 st.T(L"均衡曲线（9 段）", L"EQ curve (9 bands)"), fSec);
+    TextRightVC(g, RectF((REAL)L.contentX, (REAL)L.eqpCurveTitleY, (REAL)L.contentW, (REAL)L.titleH),
+                st.T(L"与「声音」页共用 · 实时写入", L"Shared with the Sound page · written live"),
+                MakeF(S(10)), t.textFaint, S(0));
+    {
+        RectF card((REAL)L.contentX, (REAL)L.eqpCurveY, (REAL)L.contentW, (REAL)L.eqpCurveH);
+        FillRound(g, card, (REAL)10, t.surface);
+        StrokeRound(g, card, (REAL)10, t.border, 1.0f);
+
+        // 预设 chips（4 列均分，可多行）
+        const int nP = PresetCount(st);
+        const int cols = L.eqpChipCols;
+        const REAL gap = (REAL)L.eqpChipGap;
+        const REAL cw = (card.Width - (REAL)S(28) - gap * (REAL)(cols - 1)) / (REAL)cols;
+        for (int i = 0; i < nP; i++) {
+            int r = i / cols, c = i % cols;
+            RectF cr(card.X + (REAL)S(14) + (REAL)c * (cw + gap),
+                     (REAL)L.eqpChipY + (REAL)r * (REAL)(L.eqpChipH + L.eqpChipGap),
+                     cw, (REAL)L.eqpChipH);
+            bool sel = (i == st.currentPreset);
+            bool hov = (st.hoverId == CID_PRESET_BASE && st.hoverIndex == i);
+            FillRound(g, cr, (REAL)7, sel ? t.accentSoft : (hov ? t.surfaceHi : Color(255, 0x24, 0x29, 0x31)));
+            if (sel) StrokeRound(g, cr, (REAL)7, t.accent, 1.0f);
+            const eposfx::Preset& p = st.presets[i];
+            std::wstring nm = st.english ? p.en : p.zh;
+            if (nm.size() > 14) nm = nm.substr(0, 13) + L"…";
+            TextCenter(g, cr, nm.c_str(), MakeF(S(11), sel), sel ? t.accent : (hov ? t.text : t.textDim));
+        }
+
+        // 9 段曲线（几何与 HitTest / 拖动一致：plotX = contentX+40, plotW = contentW-56）
+        const REAL plotX = card.X + (REAL)S(40);
+        const REAL plotW = card.Width - (REAL)S(56);
+        const REAL top = (REAL)L.eqpPlotY;
+        const REAL h = (REAL)L.eqpPlotH;
+        const REAL mid = top + h / 2;
+        Pen ml(t.border, 1.0f);
+        g.DrawLine(&ml, plotX, mid, plotX + plotW, mid);
+        Font fTick = MakeF(S(9));
+        StringFormat sfTick; sfTick.SetAlignment(StringAlignmentFar); sfTick.SetLineAlignment(StringAlignmentCenter);
+        SolidBrush brt(t.textFaint);
+        g.DrawString(L"+6", -1, &fTick, RectF(card.X + (REAL)S(8), top - (REAL)S(8), (REAL)S(24), (REAL)16), &sfTick, &brt);
+        g.DrawString(L"0",  -1, &fTick, RectF(card.X + (REAL)S(8), mid - (REAL)S(8), (REAL)S(24), (REAL)16), &sfTick, &brt);
+        g.DrawString(L"-6", -1, &fTick, RectF(card.X + (REAL)S(8), top + h - (REAL)S(8), (REAL)S(24), (REAL)16), &sfTick, &brt);
+
+        const REAL bandW = plotW / 9.0f;
+        REAL prevX = 0, prevY = 0;
+        for (int b = 0; b < 9; b++) {
+            REAL cx = plotX + bandW * (b + 0.5f);
+            REAL cy = mid - (REAL)(st.sound.speakerEq[b] / 6.0 * (h / 2));
+            if (b > 0) { Pen sp(t.accent, (REAL)2); g.DrawLine(&sp, prevX, prevY, cx, cy); }
+            prevX = cx; prevY = cy;
+        }
+        for (int b = 0; b < 9; b++) {
+            REAL cx = plotX + bandW * (b + 0.5f);
+            REAL cy = mid - (REAL)(st.sound.speakerEq[b] / 6.0 * (h / 2));
+            bool act = (st.hoverId == CID_EQ_BASE && st.hoverIndex == b);
+            Dot(g, cx, cy, (REAL)S(4.5), act ? Color(255, 255, 255, 255) : t.accent);
+            static const wchar_t* kF[9] = { L"32", L"64", L"125", L"250", L"500", L"1K", L"2K", L"4K", L"8K" };
+            StringFormat cf; cf.SetAlignment(StringAlignmentCenter);
+            g.DrawString(kF[b], -1, &fTick,
+                         RectF(cx - bandW / 2, top + h + (REAL)S(4), bandW, (REAL)16), &cf, &brt);
+        }
+    }
+
+    // ---- 三按钮：保存为预设 / 清除均衡 / 验证 EQ 生效 ----
+    {
+        const int gapB = S(10);
+        const int bw = (L.contentW - 2 * gapB) / 3;
+        const int acts[3] = { ACT_SAVE, ACT_CLEAR_EQ, ACT_EQ_TEST };
+        const wchar_t* labels[3] = { st.T(L"保存为预设", L"Save as preset"),
+                                     st.T(L"清除均衡", L"Reset EQ to flat"),
+                                     st.T(L"验证 EQ 生效", L"Verify EQ") };
+        for (int k = 0; k < 3; k++) {
+            RectF br((REAL)(L.contentX + k * (bw + gapB)), (REAL)L.eqpActY, (REAL)bw, (REAL)S(m.btnH));
+            bool hov = (st.hoverId == CID_ACTION && st.actionHint == acts[k]);
+            FillRound(g, br, (REAL)8, hov ? t.surfaceHi : t.surface);
+            StrokeRound(g, br, (REAL)8, t.border, 1.0f);
+            TextCenter(g, br, labels[k], MakeF(S(12)), hov ? t.text : t.textDim);
+        }
+    }
+
+    // ---- 作用输出（每个输出是否已挂载 APO）----
+    SectionTitle(g, (REAL)L.contentX, (REAL)(L.eqpOutTitleY + S(4)),
+                 st.T(L"作用输出", L"Outputs"), fSec);
+    {
+        int nHooked = 0, nApp = 0;
+        if (st.endpoints && st.epHooked.size() == st.endpoints->size()) {
+            for (size_t i = 0; i < st.endpoints->size(); i++) {
+                const auto& ep = (*st.endpoints)[i];
+                if (ep.kind == KIND_EXCLUDED || ep.kind == KIND_EPOS) continue;
+                nApp++;
+                if (st.epHooked[i]) nHooked++;
+            }
+        }
+        std::wstring hb;
+        if (inst) {
+            wchar_t tmp[96];
+            swprintf(tmp, 96, st.T(L"已挂载 %d / %d 个输出", L"%d of %d outputs hooked"), nHooked, nApp);
+            hb = tmp;
+        } else {
+            hb = st.T(L"安装 Equalizer APO 后可用", L"Available after installing Equalizer APO");
+        }
+        TextRightVC(g, RectF((REAL)L.contentX, (REAL)L.eqpOutTitleY, (REAL)L.contentW, (REAL)L.titleH),
+                    hb.c_str(), MakeF(S(10)), t.textFaint, S(0));
+
+        RectF card((REAL)L.contentX, (REAL)L.eqpOutY, (REAL)L.contentW, (REAL)L.eqpOutH);
+        FillRound(g, card, (REAL)10, t.surface);
+        StrokeRound(g, card, (REAL)10, t.border, 1.0f);
+        TextLeftVC(g, RectF(card.X + (REAL)S(14), card.Y, card.Width - (REAL)S(28), (REAL)L.eqpOutHdrH),
+                   st.T(L"只有已挂载的输出会执行 APO 处理；改动后可能需要重启 Windows。EPOS 耳机始终走耳机 DSP。",
+                        L"Only hooked outputs run APO; a reboot may be needed after changes. EPOS always uses its own DSP."),
+                   MakeF(S(10)), t.textFaint, S(0));
+
+        int y = (int)card.Y + L.eqpOutHdrH;
+        bool any = false;
+        int row = 0;
+        if (st.endpoints) {
+            for (size_t ei = 0; ei < st.endpoints->size(); ei++) {
+                const auto& ep = (*st.endpoints)[ei];
+                if (ep.kind == KIND_EXCLUDED) continue;
+                any = true;
+                RectF rr(card.X + (REAL)S(10), (REAL)y, card.Width - (REAL)S(20), (REAL)(L.eqpHOutRowH - 4));
+                if (row > 0) {
+                    Pen sep(t.border, 1.0f);
+                    g.DrawLine(&sep, rr.X + (REAL)S(6), rr.Y, rr.X + rr.Width - (REAL)S(6), rr.Y);
+                }
+                IconId dic = ICON_MUSIC;
+                if (ep.kind == KIND_BT) dic = ICON_BT;
+                else if (ep.kind == KIND_EPOS) dic = ICON_HEADSET;
+                else if (ep.kind == KIND_REALTEK) dic = ICON_CHIP;
+                else if (ep.kind == KIND_VIRTUAL) dic = ICON_SLIDERS;
+                DrawIcon(g, RectF(rr.X + (REAL)S(4), rr.Y + (REAL)S(9), (REAL)S(18), (REAL)S(18)),
+                         dic, t.textDim);
+
+                const bool isCur = (ep.id == st.currentOutputId);
+                const bool eposEp = (ep.kind == KIND_EPOS);
+                const bool hk = (ei < st.epHooked.size()) ? (st.epHooked[ei] != 0) : false;
+
+                // 右侧状态chip
+                const REAL chipW = (REAL)S(92), chipH = (REAL)S(24);
+                REAL chipX = rr.X + rr.Width - chipW - (REAL)S(4);
+                REAL chipY = rr.Y + (rr.Height - chipH) / 2;
+                const wchar_t* chipTxt;
+                Color chipFg, chipBg;
+                if (eposEp) {
+                    chipTxt = st.T(L"耳机 DSP", L"Headset DSP");
+                    chipFg = t.textDim; chipBg = t.surfaceHi;
+                } else if (!inst) {
+                    chipTxt = st.T(L"未安装 APO", L"No APO");
+                    chipFg = t.textFaint; chipBg = t.surfaceHi;
+                } else if (hk) {
+                    chipTxt = st.T(L"已挂载", L"Hooked");
+                    chipFg = t.accent; chipBg = t.accentSoft;
+                } else {
+                    chipTxt = st.T(L"未挂载", L"Not hooked");
+                    chipFg = t.warn; chipBg = Color(255, 0x3A, 0x2C, 0x1E);
+                }
+                RectF chip(chipX, chipY, chipW, chipH);
+                FillRound(g, chip, chipH / 2, chipBg);
+                TextCenter(g, chip, chipTxt, MakeF(S(10), true), chipFg);
+
+                // 当前默认 badge
+                REAL nameRight = chipX - (REAL)S(8);
+                if (isCur) {
+                    const REAL curW = (REAL)S(64), curH = (REAL)S(22);
+                    RectF cb(chipX - (REAL)S(8) - curW, rr.Y + (rr.Height - curH) / 2, curW, curH);
+                    FillRound(g, cb, curH / 2, t.surfaceHi);
+                    TextCenter(g, cb, st.T(L"当前默认", L"Default"), MakeF(S(10)), t.textDim);
+                    nameRight = cb.X - (REAL)S(8);
+                }
+                TextLeftVC(g, RectF(rr.X + (REAL)S(30), rr.Y, nameRight - (rr.X + (REAL)S(30)), rr.Height),
+                           ep.name.c_str(), MakeF(S(12)), ep.kind == KIND_EXCLUDED ? t.textFaint : t.text, S(0));
+                row++;
+                y += L.eqpHOutRowH;
+            }
+        }
+        if (!any) {
+            TextLeftVC(g, RectF(card.X + (REAL)S(14), (REAL)y, card.Width - (REAL)S(28), (REAL)L.eqpHOutRowH),
+                       st.T(L"未检测到可用的播放设备", L"No playback devices detected"),
+                       MakeF(S(11)), t.textFaint, S(0));
+        }
+    }
+
+    // ---- 管理卡片（安装 / 启停 / Device Selector / 配置目录 / 卸载）----
+    SectionTitle(g, (REAL)L.contentX, (REAL)(L.eqpMgrTitleY + S(4)),
+                 st.T(L"Equalizer APO 管理", L"Equalizer APO management"), fSec);
+    {
+        RectF card((REAL)L.contentX, (REAL)L.eqpMgrY, (REAL)L.contentW, (REAL)L.eqpMgrH);
+        FillRound(g, card, (REAL)10, t.surface);
+        StrokeRound(g, card, (REAL)10, inst && st.setApoEq ? t.accent : t.border, 1.0f);
+
+        Color dc = !inst ? t.warn : (st.setApoEq ? t.success : t.textDim);
+        SolidBrush db(dc);
+        g.FillEllipse(&db, card.X + (REAL)S(16), card.Y + (REAL)S(16), (REAL)S(8), (REAL)S(8));
+        const wchar_t* title = !inst ? st.T(L"未安装（可选组件）", L"Not installed (optional)")
+                              : (st.setApoEq ? st.T(L"已安装 · 通用输出 EQ 已启用", L"Installed · Generic output EQ active")
+                                             : st.T(L"已安装 · 通用输出 EQ 未启用", L"Installed · Generic output EQ off"));
+        TextLeft(g, card.X + (REAL)S(32), card.Y + (REAL)S(11), title, MakeF(S(13), true), inst ? t.text : t.warn);
+
+        if (inst) {
+            para(st.T(L"已安装：9 段曲线通过 Equalizer APO 桥接到已挂载的非 EPOS 输出；每个输出需先在 Device Selector 勾选，改动后可能需要重启。",
+                      L"Installed: the 9-band curve is bridged through Equalizer APO to hooked non-EPOS outputs. Each output must be ticked in Device Selector first; a reboot may be needed after changes."),
+                 card.X + (REAL)S(16), card.Y + (REAL)S(36), card.Width - (REAL)S(32), (REAL)S(38),
+                 MakeF(S(11)), t.textDim);
+        } else {
+            para(st.T(L"Equalizer APO 是可选的开源系统级音频组件，本程序不含驱动，不装不影响 EPOS 和其他功能。安装后可把 9 段 EQ 应用到有线 / 蓝牙 / 主板声卡等输出。",
+                      L"Equalizer APO is an optional open-source system audio component; this app ships no driver. Install it to apply the 9-band EQ to wired / Bluetooth / motherboard outputs."),
+                 card.X + (REAL)S(16), card.Y + (REAL)S(36), card.Width - (REAL)S(32), (REAL)S(38),
+                 MakeF(S(11)), t.textDim);
+        }
+
+        RectF br[4]; int acts[4];
+        int n = ApoManageButtons(st, L, br, acts);
+        for (int k = 0; k < n; k++) {
+            int act = acts[k];
+            bool hov = (st.hoverId == CID_APO_MANAGE && st.hoverIndex == act);
+            const wchar_t* label = L"";
+            bool primary = false;
+            switch (act) {
+            case APO_M_TOGGLE:
+                label = st.setApoEq ? st.T(L"停用通用输出 EQ", L"Disable generic EQ")
+                                    : st.T(L"启用通用输出 EQ", L"Enable generic EQ");
+                primary = !st.setApoEq;
+                break;
+            case APO_M_DEVSEL:
+                label = st.T(L"打开 Device Selector", L"Open Device Selector");
+                primary = (st.setApoEq && !st.apoHooked);
+                break;
+            case APO_M_UNINSTALL: label = st.T(L"卸载 Equalizer APO", L"Uninstall Equalizer APO"); break;
+            case APO_M_OPENCFG:   label = st.T(L"打开配置目录", L"Open config folder"); break;
+            case APO_M_INSTALL:   label = st.T(L"下载并安装", L"Download & install"); primary = true; break;
+            case APO_M_OPENPAGE:  label = st.T(L"打开下载页", L"Open download page"); break;
+            default:              label = L""; break;
+            }
+            if (primary) {
+                FillRound(g, br[k], (REAL)8, hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent);
+                TextCenter(g, br[k], label, MakeF(S(12), true), Color(255, 255, 255, 255));
+            } else {
+                FillRound(g, br[k], (REAL)8, hov ? t.surfaceHi : Color(255, 0x24, 0x29, 0x31));
+                StrokeRound(g, br[k], (REAL)8, hov ? t.borderHi : t.border, 1.0f);
+                TextCenter(g, br[k], label, MakeF(S(12)), hov ? t.text : t.textDim);
+            }
+        }
+    }
+
+    st.contentHeight = (float)(L.eqpEndY - L.contentTop + S(10));
+}
+
 // ---------------- 设置页 ----------------
 inline void DrawSettings(Graphics& g, AppState& st) {
     const Metrics& m = M();
@@ -2119,10 +2467,13 @@ inline void DrawSettings(Graphics& g, AppState& st) {
         const wchar_t* hzh; const wchar_t* hen;
         bool val;
     };
-    Row rows[10] = {
+    Row rows[11] = {
         { L"开机自动启动", L"Launch at sign-in",
-          L"登录 Windows 后在托盘静默运行，不弹出窗口", L"Start silently in the tray after you sign in (no window popup)",
+          L"登录 Windows 后自动启动（是否显示窗口由下一项决定）", L"Start automatically after you sign in (window behaviour is set below)",
           st.setAutostart },
+        { L"静默启动", L"Silent start",
+          L"启动时不显示窗口，只驻留托盘；单击托盘图标打开", L"Start hidden in the tray without showing the window; click the tray icon to open",
+          st.setSilentStart },
         { L"关闭按钮收进托盘", L"Close to tray",
           L"关掉窗口后继续在后台工作（托盘右键可退出）", L"Keep running in the background; quit from the tray menu",
           st.setCloseToTray },
@@ -2155,11 +2506,11 @@ inline void DrawSettings(Graphics& g, AppState& st) {
           st.setRecAuto },
     };
 
-    bool values[10] = { st.setAutostart, st.setCloseToTray, st.setAutoSwitch,
+    bool values[11] = { st.setAutostart, st.setSilentStart, st.setCloseToTray, st.setAutoSwitch,
                         st.setAutoRestore, st.setBattAlert, st.setAppPreset,
                         st.setHotkeys, st.setVolOsd, st.setAlwaysOnTop, st.setRecAuto };
 
-    for (int k = 0; k < L.setN && k < 10; k++) {
+    for (int k = 0; k < L.setN && k < 11; k++) {
         int ry = L.setY + k * L.setRowH;
         bool hov = (st.hoverId == CID_ACTION && st.actionHint == ACT_SET_TOGGLE &&
                     st.hoverIndex == k);
@@ -2191,87 +2542,6 @@ inline void DrawSettings(Graphics& g, AppState& st) {
                         : RectF(sr.X + d2 + (REAL)S(6), sr.Y, sw - d2 - (REAL)S(8), sh));
             TextCenter(g, tr, on ? st.T(L"开", L"ON") : st.T(L"关", L"OFF"), fSw,
                        on ? Color(255, 255, 255, 255) : t.textDim);
-        }
-    }
-
-    // ---- Equalizer APO 管理卡片（安装 / 卸载 / 启停，可插拔）----
-    SectionTitle(g, (REAL)L.contentX, (REAL)(L.setApoTitleY + S(4)),
-                 st.T(L"Equalizer APO · 通用输出 EQ", L"Equalizer APO · Generic output EQ"), fSec);
-    {
-        const bool inst = st.apoInstalled;
-        const bool on = inst && st.setApoEq;
-        RectF card((REAL)L.contentX, (REAL)L.setApoY, (REAL)L.contentW, (REAL)L.setApoH);
-        FillRound(g, card, (REAL)10, t.surface);
-        StrokeRound(g, card, (REAL)10, on ? t.accent : t.border, 1.0f);
-
-        // 状态点 + 状态标题
-        {
-            Color dc = on ? t.success : (inst ? t.textDim : t.warn);
-            SolidBrush db(dc);
-            g.FillEllipse(&db, card.X + (REAL)S(16), card.Y + (REAL)S(16),
-                          (REAL)S(8), (REAL)S(8));
-            std::wstring title = !inst
-                ? st.T(L"未安装（可选组件）", L"Not installed (optional)")
-                : (st.setApoEq
-                    ? st.T(L"已安装 · 通用输出 EQ 已启用", L"Installed · Generic output EQ active")
-                    : st.T(L"已安装 · 通用输出 EQ 未启用", L"Installed · Generic output EQ off"));
-            TextLeft(g, card.X + (REAL)S(32), card.Y + (REAL)S(11), title.c_str(),
-                     MakeF(S(13), true), inst ? t.text : t.warn);
-        }
-        // 说明两行
-        {
-            const wchar_t* l1; const wchar_t* l2;
-            if (inst) {
-                l1 = st.T(L"9 段 EQ 桥接到非 EPOS 输出（Realtek / 蓝牙等）；每个输出都要先在 Device Selector 里勾选才会挂载，",
-                          L"Bridges the 9-band EQ to non-EPOS outputs (Realtek, Bluetooth...); each output must be ticked in Device Selector first,");
-                l2 = st.T(L"勾选后按提示重启。EPOS 输出不经过它，停用或卸载立即恢复直通。",
-                          L"then reboot if asked. EPOS output bypasses it; disable or uninstall to restore passthrough.");
-            } else {
-                l1 = st.T(L"Equalizer APO 是可选的系统级音频处理组件，本程序不含驱动；不装不影响 EPOS 和其他功能。",
-                          L"Equalizer APO is an optional system audio component; this app ships no driver.");
-                l2 = st.T(L"安装后可把 9 段 EQ 应用到有线耳机 / 主板声卡等非 EPOS 输出，并可随时停用或卸载。",
-                          L"Install it to apply the 9-band EQ to wired headphones / motherboard audio; disable or uninstall anytime.");
-            }
-            TextLeft(g, card.X + (REAL)S(16), card.Y + (REAL)S(36), l1, MakeF(S(11)), t.textDim);
-            TextLeft(g, card.X + (REAL)S(16), card.Y + (REAL)S(54), l2, MakeF(S(11)), t.textDim);
-        }
-        // 操作按钮（几何与命中同源：ApoManageButtons）
-        {
-            RectF br[4]; int acts[4];
-            int n = ApoManageButtons(st, L, br, acts);
-            for (int k = 0; k < n; k++) {
-                int act = acts[k];
-                bool hov = (st.hoverId == CID_APO_MANAGE && st.hoverIndex == act);
-                const wchar_t* label;
-                Color fg = t.textDim;
-                bool primary = false;
-                switch (act) {
-                case APO_M_TOGGLE:
-                    label = st.setApoEq ? st.T(L"停用通用输出 EQ", L"Disable generic EQ")
-                                        : st.T(L"启用通用输出 EQ", L"Enable generic EQ");
-                    primary = !st.setApoEq;
-                    break;
-                case APO_M_DEVSEL:
-                    label = st.T(L"打开 Device Selector", L"Open Device Selector");
-                    // 开关开着但当前输出未挂载：这是最该点的按钮，突出显示
-                    primary = (st.setApoEq && !st.apoHooked);
-                    break;
-                case APO_M_UNINSTALL: label = st.T(L"卸载 Equalizer APO", L"Uninstall Equalizer APO"); break;
-                case APO_M_OPENCFG:   label = st.T(L"打开配置目录", L"Open config folder"); break;
-                case APO_M_INSTALL:   label = st.T(L"下载并安装", L"Download & install"); primary = true; break;
-                case APO_M_OPENPAGE:  label = st.T(L"打开下载页", L"Open download page"); break;
-                default:              label = L""; break;
-                }
-                if (primary) {
-                    Color bgc = hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent;
-                    FillRound(g, br[k], (REAL)8, bgc);
-                    TextCenter(g, br[k], label, MakeF(S(12), true), Color(255, 255, 255, 255));
-                } else {
-                    FillRound(g, br[k], (REAL)8, hov ? t.surfaceHi : Color(255, 0x24, 0x29, 0x31));
-                    StrokeRound(g, br[k], (REAL)8, hov ? t.borderHi : t.border, 1.0f);
-                    TextCenter(g, br[k], label, MakeF(S(12)), hov ? t.text : t.textDim);
-                }
-            }
         }
     }
 
@@ -2457,6 +2727,7 @@ inline void DrawAll(Graphics& g, AppState& st) {
     switch (st.page) {
     case PAGE_OVERVIEW: DrawOverview(g, st); break;
     case PAGE_SOUND:    DrawSound(g, st);    break;
+    case PAGE_EQ:       DrawEqPage(g, st);   break;
     case PAGE_MIC:      DrawMic(g, st);      break;
     case PAGE_DEVICES:  DrawDevices(g, st);  break;
     case PAGE_MIXER:    DrawMixer(g, st);    break;

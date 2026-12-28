@@ -1102,7 +1102,6 @@ static bool g_autoSwitch = true;
 // 设备消失或默认被外部改走即自动失效。不再偷偷把「自动切换」开关关掉。
 static std::wstring g_pinOutputId;
 static std::wstring g_apoLastSig;   // 上次写入 Equalizer APO 的签名（设备名+EQ）
-static bool g_apoScrollPending = false; // 从声音页横幅跳到设置页后，等首帧画出再滚到 APO 卡片
 static bool g_battAlertOn = true;    // 低电量提醒（设置页可关）
 static bool g_restoreOn = true;      // 耳机重连后切回输出
 static bool g_appPresetOn = true;    // 按前台应用自动切预设
@@ -1311,6 +1310,7 @@ static bool WriteTextAtomic(const std::wstring& path, const std::string& data) {
 struct AppSettings {
   bool english      = false;
   bool autostart    = false;
+  bool silentStart  = true;   // 静默启动（独立选项，默认开：保持旧行为）
   bool closeToTray  = true;
   bool autoSwitch   = true;
   bool autoRestore  = true;
@@ -1375,7 +1375,7 @@ static bool SetAutostart(bool on) {
   if (on) {
     wchar_t path[MAX_PATH] = {0};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
-    // 带 --autostart：登录后静默进入托盘，不弹主窗口（业界常见做法，Run 键带启动参数）
+    // 带 --autostart 标记这是登录自启；是否静默显示窗口由「静默启动」设置单独决定
     std::wstring v = L"\"" + std::wstring(path) + L"\" --autostart";
     ok = (RegSetValueExW(k, kRunValue, 0, REG_SZ, (const BYTE*)v.c_str(),
                          (DWORD)((v.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
@@ -1413,6 +1413,7 @@ static AppSettings LoadSettings() {
       bool on = (val == "1" || val == "on" || val == "true" || val == "en");
       if (key == "language")        a.english     = on;
       else if (key == "autostart")  a.autostart   = on;
+      else if (key == "silent_start") a.silentStart = on;
       else if (key == "close_to_tray") a.closeToTray = on;
       else if (key == "auto_switch")   a.autoSwitch  = on;
       else if (key == "auto_restore")  a.autoRestore = on;
@@ -1459,6 +1460,7 @@ static void SaveSettings(const AppSettings& a) {
   add("; EPOS Control settings\n");
   add("language=%s\n",      a.english     ? "en" : "zh");
   add("autostart=%d\n",     a.autostart ? 1 : 0);
+  add("silent_start=%d\n",  a.silentStart ? 1 : 0);
   add("close_to_tray=%d\n", a.closeToTray ? 1 : 0);
   add("auto_switch=%d\n",   a.autoSwitch ? 1 : 0);
   add("auto_restore=%d\n",  a.autoRestore ? 1 : 0);
@@ -1517,6 +1519,7 @@ static AppSettings CurrentSettings() {
     a.presetSel = PresetSelId(g_app.presets[g_app.currentPreset]);
   a.english     = g_app.english;
   a.autostart   = g_app.setAutostart;
+  a.silentStart = g_app.setSilentStart;
   a.closeToTray = g_app.setCloseToTray;
   a.autoSwitch  = g_autoSwitch;
   a.autoRestore = g_restoreOn;
@@ -1550,6 +1553,7 @@ static void ApplySettings(const AppSettings& a) {
   g_app.english       = a.english;
   g_panel.english     = a.english;
   g_app.setAutostart  = a.autostart;
+  g_app.setSilentStart = a.silentStart;
   g_app.setCloseToTray = a.closeToTray;
   g_app.setAutoSwitch = a.autoSwitch;
   g_app.setAutoRestore = a.autoRestore;
@@ -1657,6 +1661,7 @@ static void SetLanguage(bool english) {
 #define WM_APP_BOOT (WM_APP + 2)
 #define WM_APP_APO_DL (WM_APP + 5)   // Equalizer APO 安装包下载线程完成
 #define WM_APP_EQTEST (WM_APP + 6)   // 通用输出 EQ 回环自检线程完成
+#define WM_APP_SHOW   (WM_APP + 7)   // 第二次启动：把已有实例的窗口呼出到前台
 // （全局快捷键的 ID 与可改键逻辑定义在上面的"全局快捷键"块里）
 #define ID_TRAY 1001
 #define IDM_SHOW   2001
@@ -3491,7 +3496,7 @@ static void ApplySoundToDevice2() {
 static void StartApoInstall(HWND hwnd);
 static void StartEqSelfTest(HWND hwnd);
 
-// 启用 / 停用通用输出 EQ（设置页 Equalizer APO 管理卡片用）。
+// 启用 / 停用通用输出 EQ（均衡器页 Equalizer APO 管理卡片用）。
 // 未安装或写不进 config 时保持关闭，并用应用内模态卡片说明原因。
 static void SetApoEqEnabled(bool nv) {
   if (nv) {
@@ -3721,7 +3726,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     break;
   }
 
-  // Equalizer APO 管理卡片按钮（设置页）
+  // Equalizer APO 管理卡片按钮（均衡器页 / 浮层）
   case eui2::CID_APO_MANAGE: {
     switch (h.index) {
     case eui2::APO_M_TOGGLE:
@@ -3786,11 +3791,10 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       break;
     }
     case eui2::ACT_OPEN_APO_CARD: {
-      g_app.page = eui2::PAGE_SETTINGS;
+      g_app.page = eui2::PAGE_EQ;
       g_app.scroll.offset = 0;
       g_app.contentOffset = 0;
-      g_apoScrollPending = true;
-      Log(L"sound: banner -> settings APO card");
+      Log(L"sound: banner -> equalizer page");
       break;
     }
     case eui2::ACT_SAVE: {
@@ -3978,11 +3982,11 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       break;
 
     case eui2::ACT_SET_TOGGLE: {
-      bool* fields[10] = { &g_app.setAutostart, &g_app.setCloseToTray, &g_app.setAutoSwitch,
-                           &g_app.setAutoRestore, &g_app.setBattAlert, &g_app.setAppPreset,
-                           &g_app.setHotkeys, &g_app.setVolOsd, &g_app.setAlwaysOnTop,
-                           &g_app.setRecAuto };
-      if (h.index >= 0 && h.index < 10) {
+      bool* fields[11] = { &g_app.setAutostart, &g_app.setSilentStart, &g_app.setCloseToTray,
+                           &g_app.setAutoSwitch, &g_app.setAutoRestore, &g_app.setBattAlert,
+                           &g_app.setAppPreset, &g_app.setHotkeys, &g_app.setVolOsd,
+                           &g_app.setAlwaysOnTop, &g_app.setRecAuto };
+      if (h.index >= 0 && h.index < 11) {
         bool nv = !*fields[h.index];
         *fields[h.index] = nv;
         switch (h.index) {
@@ -3992,11 +3996,14 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
             Log(L"settings: autostart -> %d (reg ok=%d)", (int)g_app.setAutostart, (int)ok);
             break;
           }
-          case 2: g_autoSwitch   = nv; if (nv) g_pinOutputId.clear(); break;   // 重开自动 = 释放手动 pin
-          case 3: g_restoreOn    = nv; break;
-          case 4: g_battAlertOn  = nv; break;
-          case 5: g_appPresetOn  = nv; g_fgExe.clear(); break;
-          case 6: {   // 全局快捷键总开关：关掉立刻把热键还给系统
+          case 1:   // 静默启动（独立选项；下次启动生效，不影响本次已显示的窗口）
+            Log(L"settings: silent start -> %d", (int)nv);
+            break;
+          case 3: g_autoSwitch   = nv; if (nv) g_pinOutputId.clear(); break;   // 重开自动 = 释放手动 pin
+          case 4: g_restoreOn    = nv; break;
+          case 5: g_battAlertOn  = nv; break;
+          case 6: g_appPresetOn  = nv; g_fgExe.clear(); break;
+          case 7: {   // 全局快捷键总开关：关掉立刻把热键还给系统
             g_hkEnabled = nv;
             g_hkCapture = -1;
             RegisterAllHotkeys();
@@ -4006,18 +4013,18 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
                     : (nv ? L"已启用全局快捷键" : L"已停用全部全局快捷键"));
             break;
           }
-          case 7: { // 音量浮层：关掉就连回调一起摘掉，彻底不做无用功
+          case 8: { // 音量浮层：关掉就连回调一起摘掉，彻底不做无用功
             bool ok = false;
             if (nv) ok = volosd::Attach(g_hwnd);
             else    volosd::Detach();
             Log(L"settings: volume osd -> %d (attach=%d)", (int)nv, (int)ok);
             break;
           }
-          case 8:   // 窗口置顶
+          case 9:   // 窗口置顶
             ApplyTopMost(nv);
             Log(L"settings: always on top -> %d", (int)nv);
             break;
-          case 9:   // 录音设备自动切换
+          case 10:  // 录音设备自动切换
             g_recAutoSwitch = nv;
             Log(L"settings: auto-switch microphone -> %d", (int)nv);
             break;
@@ -4626,7 +4633,7 @@ static void RunEqSelfTestWorker(std::array<double, 9> eq) {
     wchar_t b[220];
     swprintf(b, 220,
              L"设置曲线与实测差异过大（最大偏差 %.1f dB）：APO 没有作用到当前输出。"
-             L"常见原因：该输出没在 Equalizer APO 的 Device Selector 里勾选（设置页卡片可一键打开）、配置被其他软件改写，或播放走了 WASAPI 独占模式。",
+             L"常见原因：该输出没在 Equalizer APO 的 Device Selector 里勾选（均衡器页可一键打开）、配置被其他软件改写，或播放走了 WASAPI 独占模式。",
              maxDev);
     FinishEqTest(2, b);
   }
@@ -4662,8 +4669,8 @@ static void StartEqSelfTest(HWND hwnd) {
   if (!g_app.setApoEq) {
     g_app.eqTestVerdict = 3;
     g_app.eqTestDevMax = 0.0f;
-    g_app.eqTestMsg = g_app.T(L"通用输出 EQ 还没开启：请先到 设置 → Equalizer APO 卡片点「启用通用输出 EQ」。",
-                              L"Generic output EQ is off: go to Settings → Equalizer APO card and click \"Enable generic EQ\" first.");
+    g_app.eqTestMsg = g_app.T(L"通用输出 EQ 还没开启：请先到「均衡器」页点「启用通用输出 EQ」。",
+                              L"Generic output EQ is off: open the Equalizer page and click \"Enable generic EQ\" first.");
     g_app.apoOpen = true;
     g_app.apoMode = eui2::APO_MODE_EQTEST_RESULT;
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -4784,23 +4791,7 @@ static void HandleApoBtn(int id) {
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   switch (msg) {
-    case WM_PAINT: {
-      Repaint(hwnd);
-      // 从声音页桥接状态条跳过来：等设置页完成一次绘制（contentHeight 才是设置页的）后再滚动定位
-      if (g_apoScrollPending) {
-        g_apoScrollPending = false;
-        if (g_app.page == eui2::PAGE_SETTINGS) {
-          eui2::Layout L = eui2::ComputeLayout(g_app);
-          float target = (float)(L.setApoTitleY - L.viewY - L.padPx) + g_app.contentOffset;
-          float mx = eui2::MaxScroll(g_app);
-          if (target < 0) target = 0;
-          if (target > mx) target = mx;
-          g_app.contentOffset = target;
-          InvalidateRect(hwnd, nullptr, FALSE);
-        }
-      }
-      return 0;
-    }
+    case WM_PAINT: Repaint(hwnd); return 0;
 
     case WM_ERASEBKGND: return 1;
 
@@ -5161,17 +5152,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
           return 0;
         }
         // ★ 拖动坐标必须来自 ComputeLayout()，与绘制完全一致
-        if (g_eqDrag >= 0 && (g_app.page == eui2::PAGE_MIC || g_app.page == eui2::PAGE_SOUND)) {
+        if (g_eqDrag >= 0 && (g_app.page == eui2::PAGE_MIC || g_app.page == eui2::PAGE_SOUND ||
+                              g_app.page == eui2::PAGE_EQ)) {
           const eui2::Metrics& m = eui2::M();
           const int dd2 = m.dpi;
           auto S = [dd2](int v) { return MulDiv(v, dd2, 96); };
           eui2::Layout L = eui2::ComputeLayout(g_app);
 
           bool isMic = (g_app.page == eui2::PAGE_MIC);
-          int eqTop = isMic ? L.micEqY : L.eqY;
-          int eqH   = isMic ? L.micEqH : L.eqH;
-          REAL top  = (REAL)(eqTop + S(isMic ? 20 : 22));
-          REAL h    = (REAL)(eqH - S(isMic ? 52 : 56));
+          bool isEqp = (g_app.page == eui2::PAGE_EQ);
+          int eqTop = isMic ? L.micEqY : (isEqp ? L.eqpPlotY : L.eqY);
+          int eqH   = isMic ? L.micEqH : (isEqp ? L.eqpPlotH : L.eqH);
+          REAL top  = (REAL)(eqTop + S(isMic ? 20 : (isEqp ? 0 : 22)));
+          REAL h    = (REAL)(eqH - S(isMic ? 52 : (isEqp ? 0 : 56)));
           REAL mid  = top + h / 2;
           double frac = (double)(mid - p.y) / (double)(h / 2);
           if (frac >  1.0) frac =  1.0;
@@ -5556,6 +5549,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       return 0;
     }
 
+    case WM_APP_SHOW: {
+      // 已有实例在托盘里（可能隐藏）：把它的窗口显示并抢回前台，然后新进程自己退出
+      g_winVisible = true;
+      ShowWindow(hwnd, SW_SHOW);
+      if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+      ActivateMainWindow();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
     case WM_APP_EQTEST: {
       if (g_eqTestBusy) break;
       KillTimer(hwnd, 3);
@@ -5739,6 +5741,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
           }
         }
+        // 每个输出端点的挂载状态（均衡器页「作用输出」列表用；2 秒一轮，几个注册表读）
+        {
+          std::vector<char> nh(g_eps.size(), 0);
+          if (g_app.apoInstalled) {
+            for (size_t i = 0; i < g_eps.size(); i++)
+              if (g_eps[i].kind != KIND_EXCLUDED)
+                nh[i] = apoeq::EndpointHasApo(g_eps[i].id) ? 1 : 0;
+          }
+          if (nh != g_app.epHooked) {
+            g_app.epHooked.swap(nh);
+            if (g_app.page == eui2::PAGE_EQ && g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+          }
+        }
         SyncApoEq();
         // 音量：从 Windows 端点读（拖动中不要覆盖，否则滑块会跳）
         if (g_volDrag < 0) {
@@ -5836,10 +5851,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
     return cnt;     // 退出码 = 找到的数量
   }
   g_dryRun = (lpCmdLine && wcsstr(lpCmdLine, L"--dry-run") != nullptr);
-  // 静默启动：开机自启（--autostart）或手动 --silent / --minimized，只驻留托盘不弹窗
-  const bool silentStart = CmdHasFlag(lpCmdLine, L"--autostart") ||
-                           CmdHasFlag(lpCmdLine, L"--silent") ||
-                           CmdHasFlag(lpCmdLine, L"--minimized");
+  // 启动方式：--autostart 表示登录自启；--silent / --minimized 强制只进托盘。
+  // 是否静默显示窗口由设置项「静默启动」(silent_start) 单独决定，不再和开机自启绑在一起。
+  const bool argAutostart = CmdHasFlag(lpCmdLine, L"--autostart");
+  const bool argSilent = CmdHasFlag(lpCmdLine, L"--silent") ||
+                         CmdHasFlag(lpCmdLine, L"--minimized");
   // 调试开关：--sim-battery=15 用于验证低电量提醒，不影响真实读数路径
   if (lpCmdLine) {
     const wchar_t* sb = wcsstr(lpCmdLine, L"--sim-battery=");
@@ -5895,6 +5911,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
     g_audio.Shutdown();
     CoUninitialize();
     return 0;
+  }
+
+  // ★ 单实例：已有实例在运行（通常是开机自启后常驻托盘 / 静默启动）时，
+  //   第二次双击 exe 不应该再起一个隐藏进程，而是把已有窗口呼出到前台。
+  {
+    HANDLE hOne = CreateMutexW(nullptr, FALSE, L"Local\\eposwitch_single_instance");
+    if (hOne && GetLastError() == ERROR_ALREADY_EXISTS) {
+      if (HWND prev = FindWindowW(L"EpoSwitchUI", nullptr))
+        PostMessageW(prev, WM_APP_SHOW, 0, 0);
+      CloseHandle(hOne);
+      CoUninitialize();
+      return 0;
+    }
+    // 句柄故意不关：随进程退出释放，保证本进程存活期间互斥体一直有效
   }
 
   GdiplusStartupInput gsi;
@@ -5959,9 +5989,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   ReloadPresets();
   { AppSettings a = LoadSettings(); ApplySettings(a); }
   g_app.apoInstalled = apoeq::Installed();
+  g_eps = g_audio.ActiveRender();
+  g_epc = g_audio.ActiveCapture();
+  g_app.endpoints = &g_eps;
+  g_app.captureEndpoints = &g_epc;
   g_app.currentOutputId = g_audio.DefaultId(eConsole);
   g_app.apoHooked = apoeq::EndpointHasApo(g_app.currentOutputId);
+  {
+    g_app.epHooked.assign(g_eps.size(), 0);
+    if (g_app.apoInstalled)
+      for (size_t i = 0; i < g_eps.size(); i++)
+        if (g_eps[i].kind != KIND_EXCLUDED)
+          g_app.epHooked[i] = apoeq::EndpointHasApo(g_eps[i].id) ? 1 : 0;
+  }
   ApplyTopMost(g_app.setAlwaysOnTop);
+  // ★ 静默启动：设置项独立控制（对所有启动方式生效）；--silent / --minimized 仍可强制
+  const bool silentStart = argSilent || g_app.setSilentStart;
 
   // EPOS 管道：GSUIPipe 只能有一个 server，官方 UI 开着时我们无法接管
   // ★ 先显示窗口，再做慢初始化。
@@ -5971,7 +6014,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
   //   静默进托盘，不显示窗口、不抢前台；点托盘图标或其它入口照常弹出。
   if (silentStart) {
     g_winVisible = false;
-    Log(L"[BOOT +%lu ms] silent start -> tray only (window hidden)", GetTickCount() - g_tBoot);
+    Log(L"[BOOT +%lu ms] silent start -> tray only (window hidden) [setting=%d cli=%d autostart=%d]",
+        GetTickCount() - g_tBoot, (int)g_app.setSilentStart, (int)argSilent, (int)argAutostart);
   } else {
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
