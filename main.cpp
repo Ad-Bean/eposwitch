@@ -3797,6 +3797,13 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       Log(L"sound: banner -> equalizer page");
       break;
     }
+    case eui2::ACT_GOTO_SOUND: {
+      g_app.page = eui2::PAGE_SOUND;
+      g_app.scroll.offset = 0;
+      g_app.contentOffset = 0;
+      Log(L"equalizer: hero -> sound page");
+      break;
+    }
     case eui2::ACT_SAVE: {
       int n = (int)eposfx::LoadCustomPresets().size() + 1;
       eposfx::Preset np;
@@ -4255,16 +4262,41 @@ static void PollDeviceList() {
   g_app.serviceOk = true;
 }
 
-// 通用输出 EQ 同步：仅当开启且当前默认输出不是 EPOS/虚拟端点时，
-// 按"设备名 + 当前 9 段曲线"签名重写 Equalizer APO include 文件（不变则跳过）。
+// 通用输出 EQ 同步：按"目标设备名 + 当前 9 段曲线"签名重写 Equalizer APO include 文件（不变则跳过）。
+// 曲线是共享的（EPOS 耳机 DSP 与非 EPOS APO 用同一份）：
+//   - 当前默认输出是 APO 可处理的设备（Realtek / 蓝牙等）→ 目标就是它；
+//   - 当前默认输出是 EPOS / 虚拟 / 被排除端点 → 沿用上一个真实目标继续同步，
+//     这样在 EPOS 下改曲线时 include 文件也保持最新（与设置/EPOS DSP 一致），
+//     不会出现"切到 EPOS 改曲线后 APO 文件还停在旧曲线"的错位。
+static std::wstring g_apoTarget;   // 最近一次 APO 同步的真实输出设备名
 static void SyncApoEq() {
   if (!g_app.setApoEq) return;
   if (!apoeq::Installed()) return;   // 已卸载/未装：不反复尝试写配置
   const Endpoint* ep = nullptr;
   for (auto& e : g_eps) if (e.id == g_app.currentOutputId) { ep = &e; break; }
   if (!ep) return;
-  if (ep->kind == KIND_EPOS || ep->kind == KIND_VIRTUAL || ep->kind == KIND_EXCLUDED) return;
-  std::wstring sig = ep->name + L"|";
+  std::wstring target;
+  if (ep->kind == KIND_EPOS || ep->kind == KIND_VIRTUAL || ep->kind == KIND_EXCLUDED) {
+    if (g_apoTarget.empty()) {
+      // 刚启动时内存里没有上次目标：从 include 文件读回 Device 目标并在当前端点里找回原名
+      std::wstring tok = apoeq::ReadEqFileDevice();
+      if (tok.empty()) return;
+      for (auto& e : g_eps)
+        if (e.kind != KIND_EPOS && e.kind != KIND_VIRTUAL && e.kind != KIND_EXCLUDED &&
+            apoeq::NormalizeDeviceToken(e.name) == tok) { g_apoTarget = e.name; break; }
+      if (g_apoTarget.empty()) return;
+    }
+    bool exists = false;
+    for (auto& e : g_eps)
+      if (e.name == g_apoTarget && e.kind != KIND_EPOS && e.kind != KIND_VIRTUAL &&
+          e.kind != KIND_EXCLUDED) { exists = true; break; }
+    if (!exists) return;            // 上一个目标已不在了：不往不存在的设备写
+    target = g_apoTarget;
+  } else {
+    target = ep->name;
+    g_apoTarget = target;
+  }
+  std::wstring sig = target + L"|";
   for (int i = 0; i < 9; i++) {
     wchar_t b[24];
     swprintf(b, 24, L"%.1f,", g_app.sound.speakerEq[i] * 100.0);
@@ -4273,15 +4305,15 @@ static void SyncApoEq() {
   // config.txt 里已有 preamp 余量变了（例如用户改了默认 -6 dB）也要重算/重写 preamp
   {
     wchar_t b[32];
-    swprintf(b, 32, L"|hr%.1f", apoeq::BasePreampHeadroomDb(ep->name) * 10.0);
+    swprintf(b, 32, L"|hr%.1f", apoeq::BasePreampHeadroomDb(target) * 10.0);
     sig += b;
   }
   if (sig == g_apoLastSig) return;
-  std::string cfg = apoeq::BuildEqConfig(ep->name, g_app.sound.speakerEq);
+  std::string cfg = apoeq::BuildEqConfig(target, g_app.sound.speakerEq);
   std::wstring err;
   if (apoeq::WriteEqFile(cfg, err)) {
     g_apoLastSig = sig;
-    Log(L"apo: synced [%ls]", ep->name.c_str());
+    Log(L"apo: synced [%ls]", target.c_str());
   } else {
     static std::wstring lastErr;
     if (err != lastErr) { lastErr = err; Log(L"apo: write failed: %ls", err.c_str()); }
@@ -4666,6 +4698,11 @@ static void StartEqSelfTestNow(HWND hwnd) {
 }
 
 static void StartEqSelfTest(HWND hwnd) {
+  // 当前默认输出是 EPOS：EQ 在耳机 DSP 里执行，系统回环抓不到 → 这个测试对 EPOS 输出没有意义
+  if (eui2::CurrentOutputIsEpos(g_app)) {
+    Log(L"eqtest: skipped, current output is the EPOS headset");
+    return;
+  }
   if (!g_app.setApoEq) {
     g_app.eqTestVerdict = 3;
     g_app.eqTestDevMax = 0.0f;

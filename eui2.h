@@ -60,7 +60,8 @@ enum {
     ACT_HK_EDIT,     // 全局快捷键：录制新组合键（index = 第几项）
     ACT_HK_CLEAR,    // 全局快捷键：清除该项（index = 第几项）
     ACT_EQ_TEST,     // 通用输出模式：回环实测 EQ 是否生效
-    ACT_OPEN_APO_CARD // 点击声音页桥接状态条 → 跳到设置页 Equalizer APO 卡片
+    ACT_OPEN_APO_CARD, // 点击声音页桥接状态条 → 跳到设置页 Equalizer APO 卡片
+    ACT_GOTO_SOUND   // 均衡器页：当前输出是 EPOS 时，主按钮跳到「声音」页
 };
 
 // 音量滑块 ID（命中测试返回，拖动由 WM_MOUSEMOVE 处理）
@@ -265,7 +266,7 @@ enum {
 };
 
 // 均衡器页辅助：当前默认输出是否 EPOS 耳机；Hero 主按钮动作
-// （>=0 = APO_M_* 管理动作；-2 = 验证 EQ（ACT_EQ_TEST）；-1 = 不显示按钮）
+// （>=0 = APO_M_* 管理动作；-2 = 验证 EQ（ACT_EQ_TEST）；-3 = 打开「声音」页；-1 = 不显示按钮）
 inline bool CurrentOutputIsEpos(const AppState& st) {
     if (!st.endpoints) return false;
     for (const auto& ep : *st.endpoints)
@@ -273,11 +274,13 @@ inline bool CurrentOutputIsEpos(const AppState& st) {
     return false;
 }
 inline int EqpHeroCta(const AppState& st) {
+    // 当前默认输出是 EPOS：EQ 由耳机 DSP 执行，与 APO 状态无关。
+    // 主按钮去「声音」页（那里能调 EPOS 音效）；APO 的安装/启停留在下方管理卡片。
+    if (CurrentOutputIsEpos(st)) return -3;
     if (!st.apoInstalled) return APO_M_INSTALL;
     if (!st.setApoEq) return APO_M_TOGGLE;
     if (st.apoHooked) return -2;
-    if (!CurrentOutputIsEpos(st)) return APO_M_DEVSEL;
-    return -1;
+    return APO_M_DEVSEL;
 }
 
 // Equalizer APO 引导浮层：模式与按钮动作
@@ -437,6 +440,7 @@ struct Layout {
     int eqpChipY = 0, eqpChipH = 28, eqpChipGap = 8, eqpChipCols = 4;
     int eqpPlotY = 0, eqpPlotH = 0;
     int eqpActY = 0;
+    int eqpHintY = 0, eqpHintH = 0;   // EPOS 当前输出：验证按钮禁用 + 说明行
     int eqpOutTitleY = 0, eqpOutY = 0, eqpOutH = 0, eqpOutHdrH = 36, eqpHOutRowH = 42, eqpOutN = 0;
     int eqpMgrTitleY = 0, eqpMgrY = 0, eqpMgrH = 0;
     int eqpEndY = 0;
@@ -641,7 +645,15 @@ inline Layout ComputeLayout(const AppState& st) {
         L.eqpCurveH = (L.eqpPlotY - L.eqpCurveY) + L.eqpPlotH + SC(26);
         qy += L.eqpCurveH + SC(10);
         // 曲线操作按钮（保存为预设 / 清除均衡 / 验证 EQ）
-        L.eqpActY = qy; qy += SC(m.btnH) + gapQ;
+        L.eqpActY = qy; qy += SC(m.btnH);
+        L.eqpHintY = qy; L.eqpHintH = 0;
+        if (CurrentOutputIsEpos(st)) {
+            qy += SC(8);
+            L.eqpHintY = qy;
+            L.eqpHintH = SC(20);
+            qy += SC(20);
+        }
+        qy += gapQ;
         // 作用输出列表
         L.eqpOutTitleY = qy; qy += L.titleH;
         L.eqpOutHdrH = SC(36);
@@ -1165,6 +1177,7 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
             RectF hb((REAL)L.eqpHeroBtnX, (REAL)L.eqpHeroBtnY, (REAL)L.eqpHeroBtnW, (REAL)L.eqpHeroBtnH);
             if (InRect(hb, p)) {
                 if (cta == -2) { h.id = CID_ACTION; h.action = ACT_EQ_TEST; }
+                else if (cta == -3) { h.id = CID_ACTION; h.action = ACT_GOTO_SOUND; }
                 else { h.id = CID_APO_MANAGE; h.index = cta; }
                 return h;
             }
@@ -1202,6 +1215,8 @@ inline HitInfo HitTest(const AppState& st, POINT p) {
             int bw = (L.contentW - 2 * gap) / 3;
             int acts[3] = { ACT_SAVE, ACT_CLEAR_EQ, ACT_EQ_TEST };
             for (int k = 0; k < 3; k++) {
+                // 当前输出是 EPOS 时，回环自检测不到耳机 DSP（APO 不在链路里）→ 按钮禁用、不响应点击
+                if (acts[k] == ACT_EQ_TEST && CurrentOutputIsEpos(st)) continue;
                 RectF bk((REAL)(L.contentX + k * (bw + gap)), (REAL)L.eqpActY, (REAL)bw, (REAL)SC2(m.btnH));
                 if (InRect(bk, p)) { h.id = CID_ACTION; h.action = acts[k]; return h; }
             }

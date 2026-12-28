@@ -2130,10 +2130,10 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
     const bool inst = st.apoInstalled;
     const bool hooked = st.apoHooked;
     int state = 4;
-    if (!inst) state = 0;
+    if (curEpos) state = 3;        // 当前输出是 EPOS 时优先按「耳机 DSP」呈现，APO 装没装/开没开都不改变这一点
+    else if (!inst) state = 0;
     else if (!st.setApoEq) state = 1;
     else if (hooked) state = 2;
-    else if (curEpos) state = 3;
 
     const Color stateCol = (state == 2 || state == 3) ? t.accent : (state == 1 ? t.textDim : t.warn);
 
@@ -2162,11 +2162,22 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
             title = st.T(L"通用输出 EQ 已生效", L"Generic output EQ is active");
             desc = st.T(L"Equalizer APO 正在当前输出上实时处理所有应用的声音。曲线与「声音」页共用：切换预设或拖动曲线会立即重写配置，无需重启。",
                         L"Equalizer APO is processing all system audio on the current output. The curve is shared with the Sound page: changing presets or dragging bands rewrites the config live, no reboot needed.");
+            if (st.eposOnline)
+                desc += st.T(L" EPOS 耳机在线时也接收同一份曲线（由耳机 DSP 执行）。",
+                             L" The EPOS headset also receives the same curve while online (executed by its DSP).");
             break;
         case 3:
             title = st.T(L"由 EPOS 耳机处理 · 不经过 APO", L"Handled by the EPOS headset · APO bypassed");
-            desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。同一份 9 段曲线会在你切换到下面已挂载的输出（如主板声卡 / 蓝牙）时由 APO 自动接管。",
-                        L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. The same 9-band curve is applied by APO as soon as you switch to a hooked output below (motherboard audio / Bluetooth).");
+            if (!inst) {
+                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。需要给有线 / 蓝牙 / 主板声卡调 EQ 时，再在下方安装 Equalizer APO。",
+                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. Install Equalizer APO below if you later want EQ on wired / Bluetooth / motherboard outputs.");
+            } else if (!st.setApoEq) {
+                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。通用输出 EQ 未启用；启用后，切换到已挂载的输出时 APO 会接管同一份曲线。",
+                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. Generic output EQ is off; once enabled, APO takes over the same curve when you switch to a hooked output.");
+            } else {
+                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。同一份 9 段曲线会在你切换到下面已挂载的输出（如主板声卡 / 蓝牙）时由 APO 自动接管。",
+                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. The same 9-band curve is applied by APO as soon as you switch to a hooked output below (motherboard audio / Bluetooth).");
+            }
             break;
         default:
             title = st.T(L"当前输出未挂载 APO", L"Current output is not hooked by APO");
@@ -2190,10 +2201,12 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
         if (cta != -1) {
             RectF hb((REAL)L.eqpHeroBtnX, (REAL)L.eqpHeroBtnY, (REAL)L.eqpHeroBtnW, (REAL)L.eqpHeroBtnH);
             bool hov = (cta == -2) ? (st.hoverId == CID_ACTION && st.actionHint == ACT_EQ_TEST)
-                                   : (st.hoverId == CID_APO_MANAGE && st.hoverIndex == cta);
+                      : (cta == -3) ? (st.hoverId == CID_ACTION && st.actionHint == ACT_GOTO_SOUND)
+                      : (st.hoverId == CID_APO_MANAGE && st.hoverIndex == cta);
             const wchar_t* lbl = cta == APO_M_INSTALL ? st.T(L"下载并安装", L"Download & install")
                                : cta == APO_M_TOGGLE  ? st.T(L"启用通用输出 EQ", L"Enable generic EQ")
                                : cta == APO_M_DEVSEL  ? st.T(L"打开 Device Selector", L"Open Device Selector")
+                               : cta == -3            ? st.T(L"打开「声音」页", L"Open Sound page")
                                                       : st.T(L"验证 EQ 生效", L"Verify EQ");
             FillRound(g, hb, (REAL)8, hov ? Color(255, 0x5C, 0xAA, 0xF4) : t.accent);
             TextCenter(g, hb, lbl, MakeF(S(12), true), Color(255, 255, 255, 255));
@@ -2203,9 +2216,19 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
     // ---- 均衡曲线（9 段，可拖动；与声音页共用同一份 speakerEq）----
     SectionTitle(g, (REAL)L.contentX, (REAL)(L.eqpCurveTitleY + S(4)),
                  st.T(L"均衡曲线（9 段）", L"EQ curve (9 bands)"), fSec);
-    TextRightVC(g, RectF((REAL)L.contentX, (REAL)L.eqpCurveTitleY, (REAL)L.contentW, (REAL)L.titleH),
-                st.T(L"与「声音」页共用 · 实时写入", L"Shared with the Sound page · written live"),
-                MakeF(S(10)), t.textFaint, S(0));
+    {
+        const wchar_t* curveSub = L"";
+        if (curEpos)
+            curveSub = st.T(L"全设备共享 · 正在写入 EPOS 耳机 DSP", L"Shared by all outputs · live to EPOS headset DSP");
+        else if (!inst || !st.setApoEq)
+            curveSub = st.T(L"全设备共享 · 通用输出 EQ 未开启", L"Shared by all outputs · generic output EQ is off");
+        else if (hooked)
+            curveSub = st.T(L"全设备共享 · 经 APO 实时作用于当前输出", L"Shared by all outputs · live via APO on current output");
+        else
+            curveSub = st.T(L"全设备共享 · 当前输出未挂载 APO，暂未生效", L"Shared by all outputs · current output not hooked (not applied)");
+        TextRightVC(g, RectF((REAL)L.contentX, (REAL)L.eqpCurveTitleY, (REAL)L.contentW, (REAL)L.titleH),
+                    curveSub, MakeF(S(10)), t.textFaint, S(0));
+    }
     {
         RectF card((REAL)L.contentX, (REAL)L.eqpCurveY, (REAL)L.contentW, (REAL)L.eqpCurveH);
         FillRound(g, card, (REAL)10, t.surface);
@@ -2276,10 +2299,17 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
                                      st.T(L"验证 EQ 生效", L"Verify EQ") };
         for (int k = 0; k < 3; k++) {
             RectF br((REAL)(L.contentX + k * (bw + gapB)), (REAL)L.eqpActY, (REAL)bw, (REAL)S(m.btnH));
-            bool hov = (st.hoverId == CID_ACTION && st.actionHint == acts[k]);
+            const bool dis = (acts[k] == ACT_EQ_TEST && curEpos);   // EPOS 输出测不了 APO
+            bool hov = !dis && (st.hoverId == CID_ACTION && st.actionHint == acts[k]);
             FillRound(g, br, (REAL)8, hov ? t.surfaceHi : t.surface);
             StrokeRound(g, br, (REAL)8, t.border, 1.0f);
-            TextCenter(g, br, labels[k], MakeF(S(12)), hov ? t.text : t.textDim);
+            TextCenter(g, br, labels[k], MakeF(S(12)), dis ? t.textFaint : (hov ? t.text : t.textDim));
+        }
+        if (L.eqpHintH > 0) {
+            TextLeftVC(g, RectF((REAL)L.contentX, (REAL)L.eqpHintY, (REAL)L.contentW, (REAL)L.eqpHintH),
+                       st.T(L"「验证 EQ 生效」用系统回环测量，测不到 EPOS 耳机 DSP；切到 Realtek / 蓝牙等输出后再验证。",
+                            L"\"Verify EQ\" uses system loopback and cannot measure the EPOS headset DSP; switch to a wired / Bluetooth output to verify."),
+                       MakeF(S(10)), t.textFaint, S(0));
         }
     }
 
@@ -2311,8 +2341,8 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
         FillRound(g, card, (REAL)10, t.surface);
         StrokeRound(g, card, (REAL)10, t.border, 1.0f);
         TextLeftVC(g, RectF(card.X + (REAL)S(14), card.Y, card.Width - (REAL)S(28), (REAL)L.eqpOutHdrH),
-                   st.T(L"只有已挂载的输出会执行 APO 处理；改动后可能需要重启 Windows。EPOS 耳机始终走耳机 DSP。",
-                        L"Only hooked outputs run APO; a reboot may be needed after changes. EPOS always uses its own DSP."),
+                   st.T(L"只有已挂载的输出能执行 APO；同一份共享曲线只作用于当前默认输出。EPOS 耳机始终走耳机 DSP。",
+                        L"Hooked outputs only; the shared curve applies to the current default output; EPOS uses its own DSP."),
                    MakeF(S(10)), t.textFaint, S(0));
 
         int y = (int)card.Y + L.eqpOutHdrH;
@@ -2428,7 +2458,8 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
                 break;
             case APO_M_DEVSEL:
                 label = st.T(L"打开 Device Selector", L"Open Device Selector");
-                primary = (st.setApoEq && !st.apoHooked);
+                // 当前是 EPOS 输出时不突出（它不走 APO，不该去 Device Selector 里勾它）
+                primary = (st.setApoEq && !st.apoHooked && !curEpos);
                 break;
             case APO_M_UNINSTALL: label = st.T(L"卸载 Equalizer APO", L"Uninstall Equalizer APO"); break;
             case APO_M_OPENCFG:   label = st.T(L"打开配置目录", L"Open config folder"); break;

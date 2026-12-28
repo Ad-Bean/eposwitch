@@ -272,6 +272,55 @@ inline double BasePreampHeadroomDb(const std::wstring& device) {
   return headroom;
 }
 
+// 端点名 → Equalizer APO `Device:` 可匹配的空格分词形式。
+// ★ Device 模式由空格分出的词组成，每个词必须出现在
+//   "<设备名> <连接名> <GUID>" 里（官方文档）。Windows 端点名是 "连接名 (设备名)"：
+//   "Speakers (Realtek(R) Audio)" 的括号不属于任何词，直接照抄会拆出
+//   "(Realtek(R)" 和 "Audio)" 这种带括号的词，匹配不到 → 整个 include 不生效！
+//   所以把括号/分隔符替换成空格：Speakers Realtek R Audio（每个词都真实存在）。
+inline std::wstring NormalizeDeviceToken(const std::wstring& device) {
+  std::wstring dev = device;
+  for (auto& c : dev) {
+    if (c == L'\r' || c == L'\n' || c == L';' || c == L'(' || c == L')' ||
+        c == L',' || c == L'[' || c == L']' || c == L'{' || c == L'}') c = L' ';
+  }
+  std::wstring t; bool sp = false;
+  for (auto c : dev) {
+    if (c == L' ' || c == L'\t') { if (!sp && !t.empty()) t += L' '; sp = true; }
+    else { t += c; sp = false; }
+  }
+  while (!t.empty() && t.back() == L' ') t.pop_back();
+  return t;
+}
+
+// 读回 eposwitch_eq.txt 里当前写的 Device 目标（已规范化）；读不到/为空文件返回空。
+// 用途：启动时默认输出就是 EPOS 耳机时，恢复"上次的 APO 目标"，让共享曲线继续同步。
+inline std::wstring ReadEqFileDevice() {
+  std::string raw;
+  if (!ReadAll(ConfigDir() + L"\\eposwitch_eq.txt", raw)) return L"";
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t eol = raw.find('\n', pos);
+    std::string line = raw.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("Device:", 0) == 0) {
+      std::string dev = line.substr(7);
+      size_t s = dev.find_first_not_of(" \t");
+      if (s == std::string::npos) return L"";
+      dev = dev.substr(s);
+      while (!dev.empty() && (dev.back() == ' ' || dev.back() == '\t')) dev.pop_back();
+      if (dev == "all" || dev.empty()) return L"";
+      int wn = ::MultiByteToWideChar(CP_UTF8, 0, dev.c_str(), (int)dev.size(), nullptr, 0);
+      std::wstring w((size_t)(wn > 0 ? wn : 0), L'\0');
+      if (wn > 0) ::MultiByteToWideChar(CP_UTF8, 0, dev.c_str(), (int)dev.size(), &w[0], wn);
+      return w;
+    }
+    if (eol == std::string::npos) break;
+    pos = eol + 1;
+  }
+  return L"";
+}
+
 // 由 9 段 dB 曲线生成 Equalizer APO 配置文本。
 // 频段与 eui2 的 9 段 EQ 标签一致：32/64/125/250/500/1k/2k/4k/8k Hz。
 // device 为空时写空文件（相当于关闭我们对任何设备的处理）。
@@ -284,26 +333,7 @@ inline std::string BuildEqConfig(const std::wstring& device, const double eq[9])
   for (int i = 0; i < 9; i++) if (eq[i] > mx) mx = eq[i];
   char b[192];
   std::string out = "# managed by eposwitch (generic output EQ) - do not edit\r\n";
-  // ★ Device 模式由空格分出的词组成，每个词必须出现在
-  //   "<设备名> <连接名> <GUID>" 里（官方文档）。Windows 端点名是 "连接名 (设备名)"：
-  //   "Speakers (Realtek(R) Audio)" 的括号不属于任何词，直接照抄会拆出
-  //   "(Realtek(R)" 和 "Audio)" 这种带括号的词，匹配不到 → 整个 include 不生效！
-  //   所以把括号/分隔符替换成空格：Speakers Realtek R Audio（每个词都真实存在）。
-  std::wstring dev = device;
-  for (auto& c : dev) {
-    if (c == L'\r' || c == L'\n' || c == L';' || c == L'(' || c == L')' ||
-        c == L',' || c == L'[' || c == L']' || c == L'{' || c == L'}') c = L' ';
-  }
-  // 压缩连续空格
-  {
-    std::wstring t; bool sp = false;
-    for (auto c : dev) {
-      if (c == L' ' || c == L'\t') { if (!sp && !t.empty()) t += L' '; sp = true; }
-      else { t += c; sp = false; }
-    }
-    while (!t.empty() && t.back() == L' ') t.pop_back();
-    dev = t;
-  }
+  std::wstring dev = NormalizeDeviceToken(device);
   int wn = ::WideCharToMultiByte(CP_UTF8, 0, dev.c_str(), (int)dev.size(), nullptr, 0, nullptr, nullptr);
   std::string devu((size_t)(wn > 0 ? wn : 0), '\0');
   if (wn > 0) ::WideCharToMultiByte(CP_UTF8, 0, dev.c_str(), (int)dev.size(), &devu[0], wn, nullptr, nullptr);

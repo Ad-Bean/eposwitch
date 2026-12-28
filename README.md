@@ -67,9 +67,19 @@ executable, no installer, no driver, no runtime dependencies.
   banner detects this from the endpoint's FxProperties and shows "Not hooked / 未挂载"
   with a hint to tick it in Device Selector and reboot; clicking that banner jumps
   straight to the Equalizer page. Prefer the stereo A2DP endpoint; don't use the
-  Hands-Free (HFP) telephony endpoint. When the EPOS headset is the active output,
-  the Equalizer page explains that its EQ is executed by the headset DSP and that
-  APO takes over automatically for hooked non-EPOS outputs.
+  Hands-Free (HFP) telephony endpoint.
+  **One shared curve, not per-device EQ:** `speaker_eq` is a single 9-band curve. While
+  the EPOS headset is online it receives that curve through its own DSP; APO gets the
+  same curve in `Device: <current default output>` so only the current default non-EPOS
+  output executes it (other hooked outputs stay flat until selected). The Outputs list
+  shows per-endpoint hook state, not separate curves.
+  When the EPOS headset is the active default output, the Equalizer page says so in the
+  hero ("Handled by the EPOS headset · APO bypassed") with an **Open Sound page** button;
+  the curve/preset editor there still edits the shared curve live on the headset DSP,
+  but **Verify EQ** is disabled (loopback cannot measure the headset DSP) with an
+  explanation line. The APO include file is kept in sync with the shared curve (target
+  recovered from the file after restart), so switching to a hooked output takes effect
+  right away.
 - **Autostart & silent start (two separate options)** — `Launch at sign-in` writes the
   Windows Run entry `"<path>\eposwitch.exe" --autostart`; the separate `Silent start`
   option (`silent_start`, on by default) decides whether a launch stays in the tray
