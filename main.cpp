@@ -965,6 +965,7 @@ static DWORD g_lastDevListReq = 0;   // 上次主动请求设备列表（rt=1）
 static bool  g_soundRestorePending = false;  // 启动时把本地音效状态推回设备（只推一次）
 static bool  g_haveLocalSound = false;       // settings.ini 里存过音效 → 本地为准，不从设备回读覆盖
 static DWORD g_soundDirtyAt = 0;             // 音效改动时间（用于防抖落盘）
+static HWND  g_hwnd = nullptr;               // 主窗口句柄（提前声明：设备曲线同步等工具函数要用）
 
 static int g_battery = -1;
 static double g_batteryAge = 1e9;
@@ -1512,6 +1513,209 @@ static void ReloadPresets() {
   g_panel.currentPreset = g_app.currentPreset;
 }
 
+static void ApplySoundToDevice2();
+static void SyncApoEq();
+
+// ---------------- 按设备独立的扬声器 EQ 曲线 ----------------
+// 每个输出各存一份 9 段曲线 + 预设选中 ID，存在 exe 同目录 device_eq.txt：
+//   key|preset_sel|eq9
+//   key = "@epos"（EPOS 耳机，经私有管道写入耳机 DSP）或播放端点名（如
+//         "Speakers (Realtek(R) Audio)"、"Headphones (SOUNDPEATS GoFree 2)"，经 Equalizer APO 生效）。
+// UI 里的 g_app.sound.speakerEq 是"当前编辑设备"的工作缓冲，g_eqBufKey 记录它属于谁；
+// 切换目标时 SyncEqTarget() 负责存取，编辑后 CommitActiveEq() 立即写回设备库并推硬件。
+static const std::wstring kEposEqKey = L"@epos";
+struct EqDevEntry {
+  std::wstring key;
+  std::string  presetSel;     // 该设备选中的预设稳定 ID（空 = 无/自定义曲线）
+  double       eq[9] = {0,0,0,0,0,0,0,0,0};
+};
+static std::vector<EqDevEntry> g_eqStore;
+static std::wstring g_eqBufKey;        // g_app.sound.speakerEq 当前代表哪个设备
+static bool g_eqMigratePending = false;
+static double g_eqLegacyEq[9] = {0,0,0,0,0,0,0,0,0};
+static std::string g_eqLegacySel;
+
+static std::wstring EqStorePath() {
+  wchar_t path[MAX_PATH] = {0};
+  GetModuleFileNameW(nullptr, path, MAX_PATH);
+  wchar_t* slash = wcsrchr(path, L'\\');
+  if (slash) wcscpy(slash + 1, L"device_eq.txt");
+  return path;
+}
+static std::wstring EqUtf8ToWide(const std::string& s) {
+  if (s.empty()) return L"";
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+  if (n <= 0) return L"";
+  std::wstring w((size_t)n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+  return w;
+}
+static EqDevEntry* EqStoreFind(const std::wstring& key) {
+  for (auto& e : g_eqStore) if (e.key == key) return &e;
+  return nullptr;
+}
+static EqDevEntry& EqStoreEnsure(const std::wstring& key) {
+  if (auto* e = EqStoreFind(key)) return *e;
+  EqDevEntry n;
+  n.key = key;
+  g_eqStore.push_back(n);
+  return g_eqStore.back();
+}
+static bool EqIsFlat(const double eq[9]) {
+  for (int i = 0; i < 9; i++) if (fabs(eq[i]) > 0.004) return false;
+  return true;
+}
+static void EqStoreSave() {
+  std::string out = "# EPOS Control - per-device speaker EQ curves\r\n"
+                    "# key|preset_sel|eq(9 values, comma separated)\r\n"
+                    "# key: @epos (EPOS headset DSP) or a playback endpoint name (Equalizer APO)\r\n";
+  char b[64];
+  for (const auto& e : g_eqStore) {
+    out += Utf8FromWide(e.key);
+    out += '|';
+    out += e.presetSel;
+    out += '|';
+    for (int i = 0; i < 9; i++) {
+      snprintf(b, sizeof(b), "%s%.2f", i ? "," : "", e.eq[i]);
+      out += b;
+    }
+    out += "\r\n";
+  }
+  if (!WriteTextAtomic(EqStorePath(), out)) Log(L"eqstore: save failed");
+}
+static void EqStoreLoad(const AppSettings& a) {
+  g_eqStore.clear();
+  g_eqBufKey.clear();
+  for (int i = 0; i < 9; i++) g_eqLegacyEq[i] = a.spkEq[i];
+  g_eqLegacySel = a.presetSel;
+  g_eqMigratePending = false;
+  const std::wstring path = EqStorePath();
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    g_eqMigratePending = true;
+    return;
+  }
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) { g_eqMigratePending = true; return; }
+  LARGE_INTEGER li; li.QuadPart = 0;
+  if (!GetFileSizeEx(h, &li) || li.QuadPart < 0 || li.QuadPart > (4 << 20)) { CloseHandle(h); return; }
+  std::string raw((size_t)li.QuadPart, '\0');
+  DWORD rd = 0;
+  if (!raw.empty()) ReadFile(h, &raw[0], (DWORD)raw.size(), &rd, nullptr);
+  CloseHandle(h);
+  raw.resize(rd);
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t eol = raw.find('\n', pos);
+    if (eol == std::string::npos) eol = raw.size();
+    std::string line = raw.substr(pos, eol - pos);
+    pos = eol + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    size_t p1 = line.find('|');
+    if (p1 == std::string::npos) continue;
+    size_t p2 = line.find('|', p1 + 1);
+    if (p2 == std::string::npos) continue;
+    EqDevEntry e;
+    e.key = EqUtf8ToWide(line.substr(0, p1));
+    e.presetSel = line.substr(p1 + 1, p2 - p1 - 1);
+    ParseEqList(line.substr(p2 + 1), e.eq);
+    if (e.key.empty() || EqStoreFind(e.key)) continue;
+    g_eqStore.push_back(e);
+  }
+  Log(L"eqstore: loaded %d device curve(s)", (int)g_eqStore.size());
+}
+static std::wstring EqEndpointKey(const Endpoint& ep) {
+  return ep.kind == KIND_EPOS ? kEposEqKey : ep.name;
+}
+// 旧版只有一份全局 speaker_eq（推给 EPOS DSP，同时经 APO 作用在当时的非 EPOS 输出上）。
+// 升级迁移：EPOS 一份 + 升级前真正挂了 APO 的非 EPOS 输出都继承旧曲线（保持升级后的听感）；
+// 没挂载的输出不继承（新设备默认平直），避免把旧曲线误套到 HDMI 等输出上。
+static void EqStoreMigrateLegacy() {
+  if (!g_eqMigratePending) return;
+  g_eqMigratePending = false;
+  {
+    EqDevEntry& e = EqStoreEnsure(kEposEqKey);
+    for (int i = 0; i < 9; i++) e.eq[i] = g_eqLegacyEq[i];
+    e.presetSel = g_eqLegacySel;
+  }
+  int apoCount = 0;
+  auto inherit = [&](const Endpoint& ep) {
+    EqDevEntry& e = EqStoreEnsure(ep.name);
+    for (int i = 0; i < 9; i++) e.eq[i] = g_eqLegacyEq[i];
+    e.presetSel = g_eqLegacySel;
+    apoCount++;
+    Log(L"eqstore: legacy APO curve -> [%ls]", ep.name.c_str());
+  };
+  if (apoeq::Installed()) {
+    for (auto& ep : g_eps) {
+      if (ep.kind == KIND_EPOS || ep.kind == KIND_VIRTUAL || ep.kind == KIND_EXCLUDED) continue;
+      if (apoeq::EndpointHasApo(ep.id)) inherit(ep);
+    }
+  }
+  if (apoCount == 0) {
+    // 没有任何已挂载输出（或 APO 未装）：给当前默认的非 EPOS 输出留一份旧曲线
+    for (auto& ep : g_eps) {
+      if (ep.id != g_app.currentOutputId) continue;
+      if (ep.kind == KIND_EPOS || ep.kind == KIND_VIRTUAL || ep.kind == KIND_EXCLUDED) break;
+      inherit(ep);
+      break;
+    }
+  }
+  EqStoreSave();
+  Log(L"eqstore: migrated legacy curve (epos=1, apo=%d, devices=%d)", apoCount, (int)g_eqStore.size());
+}
+
+// 当前默认输出端点对应的设备 key（后台动作：规则/热键/托盘预设都按「正在听的输出」）
+static std::wstring EqDefaultTargetKey() {
+  if (g_app.currentOutputId.empty()) return L"";
+  for (auto& ep : g_eps)
+    if (ep.id == g_app.currentOutputId) return EqEndpointKey(ep);
+  return L"";
+}
+// 当前页面的编辑目标：声音页在 EPOS 在线时就是 EPOS 耳机（耳机专属页）；否则是当前默认输出。
+static std::wstring EqUiTargetKey() {
+  if (g_app.page == eui2::PAGE_SOUND && g_app.eposOnline) return kEposEqKey;
+  return EqDefaultTargetKey();
+}
+static int EqMatchPresetCurve(const double eq[9], const std::string& selId) {
+  int idx = FindPresetById(selId);
+  if (idx >= 0) return idx;
+  for (size_t i = 0; i < g_app.presets.size(); i++) {
+    bool same = true;
+    for (int b = 0; b < 9; b++)
+      if (fabs(g_app.presets[i].speakerEq[b] - eq[b]) > 0.15) { same = false; break; }
+    if (same) return (int)i;
+  }
+  return -1;
+}
+// 把 buffer 写回它所属设备条目（不推硬件、不落盘）
+static void EqFlushBufferToStore() {
+  if (g_eqBufKey.empty()) return;
+  EqDevEntry& c = EqStoreEnsure(g_eqBufKey);
+  for (int i = 0; i < 9; i++) c.eq[i] = g_app.sound.speakerEq[i];
+  c.presetSel = (g_app.currentPreset >= 0 && g_app.currentPreset < (int)g_app.presets.size())
+                ? PresetSelId(g_app.presets[g_app.currentPreset]) : "";
+}
+// 目标变了（默认输出切换 / EPOS 上下线 / 页面切换）→ 存回旧设备曲线，加载新设备曲线与预设高亮。
+// force=true：设备库里的条目刚被直接改过，无条件重新读入缓冲（不把旧缓冲写回覆盖）。
+static void SyncEqTarget(bool force = false) {
+  if (g_eqMigratePending) EqStoreMigrateLegacy();
+  std::wstring want = EqUiTargetKey();
+  if (want.empty()) return;
+  if (want == g_eqBufKey && !force) return;
+  if (!force && !g_eqBufKey.empty()) EqFlushBufferToStore();
+  g_eqBufKey = want;
+  EqDevEntry& c = EqStoreEnsure(want);
+  for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = c.eq[i];
+  g_panel.sound = g_app.sound;
+  int idx = EqMatchPresetCurve(c.eq, c.presetSel);
+  g_app.currentPreset = idx;
+  g_panel.currentPreset = idx;
+  Log(L"eq: edit target -> [%ls] preset=%d", want.c_str(), idx);
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
 // 从当前全局状态整理出一份设置（保存时用）
 static AppSettings CurrentSettings() {
   AppSettings a;
@@ -1619,12 +1823,69 @@ static void ApplySettings(const AppSettings& a) {
     }
     g_soundRestorePending = true;    // 设备就绪后推回一次
   }
+  EqStoreLoad(a);   // 按设备独立曲线库（文件不存在 → 标记为旧版单曲线，等端点列表就绪后迁移）
 }
 
 // 选中预设后立即落盘（不等 1.2 秒防抖，保证"点完就关"也不丢高亮）
 static void SavePresetSelection() {
+  EqFlushBufferToStore();
+  EqStoreSave();
   g_soundDirtyAt = 0;
   SaveSettings(CurrentSettings());
+}
+
+// 把当前编辑设备的曲线/预设选择写回设备库、落盘并下发到对应硬件。
+// EPOS 目标 → 私有管道（整份 EPOS 音效）；其他输出 → 重写 APO 配置（所有非 EPOS 设备的独立块）。
+static void CommitActiveEq() {
+  if (g_eqBufKey.empty()) SyncEqTarget();
+  if (g_eqBufKey.empty()) return;
+  EqFlushBufferToStore();
+  EqStoreSave();
+  if (g_eqBufKey == kEposEqKey) {
+    ApplySoundToDevice2();
+  } else {
+    SyncApoEq();
+    g_soundDirtyAt = GetTickCount();
+  }
+  if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+// 对指定设备的独立曲线套用预设（预设卡片 / 托盘 / 热键 / 场景规则共用）。
+// EPOS 还带混响 / 3D / 麦克风侧（自定义预设）；非 EPOS 输出只有 9 段扬声器曲线。
+static void ApplyPresetToEqTarget(const std::wstring& key, int idx) {
+  if (key.empty() || idx < 0 || idx >= (int)g_app.presets.size()) return;
+  const eposfx::Preset& p = g_app.presets[idx];
+  const std::string selId = PresetSelId(p);
+  if (key == kEposEqKey) {
+    double keep[9];
+    for (int i = 0; i < 9; i++) keep[i] = g_app.sound.speakerEq[i];
+    eposfx::ApplyPresetTo(p, g_app.sound);
+    EqDevEntry& c = EqStoreEnsure(kEposEqKey);
+    for (int i = 0; i < 9; i++) c.eq[i] = g_app.sound.speakerEq[i];
+    c.presetSel = selId;
+    if (g_eqBufKey != kEposEqKey) {
+      for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = keep[i];   // 不能改到别的设备正在编辑的缓冲
+    } else {
+      g_app.currentPreset = idx;
+      g_panel.sound = g_app.sound;
+      g_app.micPresetIdx = eui2::MatchMicPreset(g_app.sound.micEq);
+    }
+    EqStoreSave();
+    ApplySoundToDevice2();
+    SavePresetSelection();
+    return;
+  }
+  EqDevEntry& c = EqStoreEnsure(key);
+  for (int i = 0; i < 9; i++) c.eq[i] = p.speakerEq[i];
+  c.presetSel = selId;
+  if (g_eqBufKey == key) {
+    for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = c.eq[i];
+    g_app.currentPreset = idx;
+    g_panel.sound = g_app.sound;
+  }
+  EqStoreSave();
+  SyncApoEq();
+  SavePresetSelection();
 }
 
 static bool LoadEnglishPref() {
@@ -1681,7 +1942,6 @@ static void SetLanguage(bool english) {
 #define IDM_SETTINGS    2605
 
 static ULONG_PTR g_gdiToken = 0;
-static HWND  g_hwnd = nullptr;
 static bool  g_winVisible = true;
 static int   g_hoverRow = -1;
 static int   g_hoverBtn = -1;
@@ -3016,7 +3276,12 @@ struct RuleState {
   std::wstring exe;            // 当前生效规则的进程名
   std::wstring savedOutId;     // 进入前的默认输出端点
   std::wstring savedPin;       // 进入前的手动 pin
-  int  savedPreset = -1;       // 进入前的 EQ 预设序号
+  int  savedPreset = -1;       // 进入前该设备高亮的预设序号（-1 = 手动曲线）
+  // 预设作用到哪台设备、进入前那台设备的曲线/预设/EPOS 其他音效字段（离开时精确还原）
+  std::wstring presetTargetKey;
+  std::string  savedPresetSel;
+  double savedEq[9] = {0,0,0,0,0,0,0,0,0};
+  eposfx::SoundState savedSound;
   bool changedOut = false;
   bool changedPreset = false;
 };
@@ -3046,19 +3311,43 @@ static void RestoreRuleState(const wchar_t* why) {
     for (auto& e : g_eps) if (e.id == st.savedOutId) { exists = true; break; }
     if (exists && g_audio.SetDefault(st.savedOutId)) {
       didOut = true;
+      g_app.currentOutputId = st.savedOutId;
+      SyncEqTarget();
       Log(L"rule: restore output -> [%ls]", st.savedOutId.c_str());
     } else {
       Log(L"rule: old output missing, keep current");
     }
   }
   g_pinOutputId = st.savedPin;     // 还原进入前的 pin（可能为空）
-  if (st.changedPreset && st.savedPreset >= 0 &&
-      st.savedPreset < (int)g_app.presets.size() &&
-      g_app.currentPreset != st.savedPreset) {
-    eposfx::ApplyPresetTo(g_app.presets[st.savedPreset], g_app.sound);
-    g_app.currentPreset = st.savedPreset;
-    g_panel.sound = g_app.sound;
-    ApplySoundToDevice2();
+  if (st.changedPreset && !st.presetTargetKey.empty() && EqStoreFind(st.presetTargetKey)) {
+    EqDevEntry& c = EqStoreEnsure(st.presetTargetKey);
+    for (int i = 0; i < 9; i++) c.eq[i] = st.savedEq[i];
+    c.presetSel = st.savedPresetSel;
+    if (st.presetTargetKey == kEposEqKey) {
+      // EPOS 除扬声器 EQ 外的音效字段也从快照还原（混响 / 3D / 直达声 / 麦克风侧等）
+      for (int i = 0; i < 9; i++) g_app.sound.micEq[i] = st.savedSound.micEq[i];
+      g_app.sound.reverb        = st.savedSound.reverb;
+      g_app.sound.noiseGate     = st.savedSound.noiseGate;
+      g_app.sound.sideToneLevel = st.savedSound.sideToneLevel;
+      g_app.sound.surround3D    = st.savedSound.surround3D;
+      g_app.sound.directSound   = st.savedSound.directSound;
+      g_app.sound.voiceEnhance  = st.savedSound.voiceEnhance;
+      g_app.sound.clamp();
+      g_app.micPresetIdx = eui2::MatchMicPreset(g_app.sound.micEq);
+      if (g_eqBufKey == kEposEqKey) {
+        for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = c.eq[i];
+        g_app.currentPreset = EqMatchPresetCurve(c.eq, c.presetSel);
+        g_panel.sound = g_app.sound;
+        g_panel.currentPreset = g_app.currentPreset;
+      }
+      EqStoreSave();
+      ApplySoundToDevice2();
+    } else {
+      EqStoreSave();
+      SyncApoEq();
+      if (g_eqBufKey == st.presetTargetKey) SyncEqTarget(true);
+      g_soundDirtyAt = GetTickCount();
+    }
     didPreset = true;
   }
   Log(L"rule: left [%ls] (%ls) restoredOut=%d restoredPreset=%d",
@@ -3072,27 +3361,9 @@ static void ApplyRule(const AppRule& r, const std::wstring& exe) {
   st.exe = exe;
   st.savedOutId = g_audio.DefaultId(eConsole);
   st.savedPin = g_pinOutputId;
-  st.savedPreset = g_app.currentPreset;
 
-  // 先切预设
-  if (!r.key.empty()) {
-    bool found = false;
-    for (size_t i = 0; i < g_app.presets.size(); i++) {
-      if (g_app.presets[i].key != r.key) continue;
-      found = true;
-      if (g_app.currentPreset != (int)i) {
-        eposfx::ApplyPresetTo(g_app.presets[i], g_app.sound);
-        g_app.currentPreset = (int)i;
-        g_panel.sound = g_app.sound;
-        ApplySoundToDevice2();
-        st.changedPreset = true;
-      }
-      break;
-    }
-    if (!found) Log(L"rule: [%ls] preset [%ls] not found", exe.c_str(), r.key.c_str());
-  }
-
-  // 再切输出设备（按名称关键词，忽略大小写；只匹配当前在线的播放端点）
+  // 先切输出设备（按名称关键词，忽略大小写；只匹配当前在线的播放端点）。
+  // 顺序：先切设备，预设再作用到"切换后的默认输出"的独立曲线上。
   if (!r.device.empty()) {
     std::wstring want = ToLowerW(r.device);
     const Endpoint* hit = nullptr;
@@ -3104,6 +3375,8 @@ static void ApplyRule(const AppRule& r, const std::wstring& exe) {
       std::wstring cur = g_audio.DefaultId(eConsole);
       if (hit->id != cur && g_audio.SetDefault(hit->id)) {
         g_pinOutputId = hit->id;     // 场景期间固定，避免被自动切换抢走
+        g_app.currentOutputId = hit->id;
+        SyncEqTarget();              // 编辑缓冲切到新设备的独立曲线
         st.changedOut = true;
         Log(L"rule: [%ls] device -> [%ls]", exe.c_str(), hit->name.c_str());
       }
@@ -3112,9 +3385,36 @@ static void ApplyRule(const AppRule& r, const std::wstring& exe) {
     }
   }
 
+  // 再切预设：作用到当前默认输出对应的设备（每台设备有自己的曲线）
+  if (!r.key.empty()) {
+    bool found = false;
+    for (size_t i = 0; i < g_app.presets.size(); i++) {
+      if (g_app.presets[i].key != r.key) continue;
+      found = true;
+      const std::wstring tkey = EqDefaultTargetKey();
+      if (!tkey.empty()) {
+        int curIdx = -1;
+        if (auto* c = EqStoreFind(tkey)) curIdx = EqMatchPresetCurve(c->eq, c->presetSel);
+        if (curIdx != (int)i) {
+          EqDevEntry& c = EqStoreEnsure(tkey);
+          st.presetTargetKey = tkey;
+          st.savedPreset = curIdx;
+          for (int b = 0; b < 9; b++) st.savedEq[b] = c.eq[b];
+          st.savedPresetSel = c.presetSel;
+          st.savedSound = g_app.sound;
+          ApplyPresetToEqTarget(tkey, (int)i);
+          st.changedPreset = true;
+        }
+      }
+      break;
+    }
+    if (!found) Log(L"rule: [%ls] preset [%ls] not found", exe.c_str(), r.key.c_str());
+  }
+
   g_ruleState = st;
-  Log(L"rule: enter [%ls] preset=[%ls] device=[%ls] changedOut=%d changedPreset=%d",
-      exe.c_str(), r.key.c_str(), r.device.c_str(), (int)st.changedOut, (int)st.changedPreset);
+  Log(L"rule: enter [%ls] preset=[%ls] device=[%ls] changedOut=%d changedPreset=%d target=[%ls]",
+      exe.c_str(), r.key.c_str(), r.device.c_str(), (int)st.changedOut, (int)st.changedPreset,
+      st.presetTargetKey.c_str());
 }
 
 static void CheckAppPreset() {
@@ -3191,6 +3491,7 @@ static void HandleMenuCmd(UINT id) {
   if (id == IDM_SETTINGS) {
     g_app.page = eui2::PAGE_SETTINGS;
     g_app.contentOffset = 0;
+    SyncEqTarget();
     ActivateMainWindow();
     return;
   }
@@ -3199,12 +3500,9 @@ static void HandleMenuCmd(UINT id) {
   if (id >= IDM_PRESET_BASE && id < IDM_PRESET_BASE + 32) {
     int idx = (int)(id - IDM_PRESET_BASE);
     if (idx >= 0 && idx < (int)g_app.presets.size()) {
-      eposfx::ApplyPresetTo(g_app.presets[idx], g_app.sound);
-      g_app.currentPreset = idx;
-      g_panel.sound = g_app.sound;
-      ApplySoundToDevice2();
-      SavePresetSelection();
-      Log(L"tray: preset applied -> %ls", g_app.presets[idx].key.c_str());
+      const std::wstring tkey = EqDefaultTargetKey();
+      ApplyPresetToEqTarget(tkey, idx);
+      Log(L"tray: preset applied -> %ls (device=%ls)", g_app.presets[idx].key.c_str(), tkey.c_str());
       InvalidateRect(g_hwnd, nullptr, FALSE);
     }
     return;
@@ -3236,6 +3534,7 @@ static void HandleMenuCmd(UINT id) {
     g_app.page = eui2::Navs()[id - IDM_PAGE_BASE].page;
     g_app.scroll.offset = 0;
     g_app.contentOffset = 0;
+    SyncEqTarget();
     ActivateMainWindow();
     return;
   }
@@ -3463,7 +3762,14 @@ static void ApplySoundToDevice2() {
     return;
   }
   epospipe::Client::ApoParams ap;
-  ap.speakerEq9 = g_app.sound.speakerEq;
+  // ★ EPOS 的扬声器曲线取自设备库里 EPOS 自己的条目，不直接用编辑缓冲：
+  //   编辑缓冲可能正代表 EQ 页里的 Realtek / 蓝牙等别的设备，直接推会把它的曲线灌进耳机 DSP。
+  double eposEq[9];
+  {
+    EqDevEntry& ce = EqStoreEnsure(kEposEqKey);
+    for (int i = 0; i < 9; i++) eposEq[i] = ce.eq[i];
+  }
+  ap.speakerEq9 = eposEq;
   ap.micEq9     = g_app.sound.micEq;
   ap.reverbLevel    = g_app.sound.reverb;
   ap.noiseGateLevel = g_app.sound.noiseGate;
@@ -3487,8 +3793,7 @@ static void ApplySoundToDevice2() {
   }
   g_panel.dirty = false;
   g_haveLocalSound = true;           // 以本地音效为准（此后配置里的 sound_saved=1）
-  // ★ EPOS 在线、但默认输出是有线/主板声卡时，同一份 EQ 也经 APO 作用于那边；
-  //   立即同步一次，不用等 2 秒轮询（离线分支一直都会立即同步，两条路径对齐）。
+  // EPOS 在线时也刷一次 APO 配置（各输出独立曲线；改动 EPOS 不影响它们，但保持调用对齐）。
   SyncApoEq();
   g_soundDirtyAt = GetTickCount();   // 交给定时器防抖落盘
 }
@@ -3571,6 +3876,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     g_app.page = eui2::NavAt(g_app, h.index).page;
     g_app.scroll.offset = 0;
     g_app.contentOffset = 0;
+    SyncEqTarget();   // 声音页（EPOS 在线）与均衡器页的编辑目标可能不同
     // 进设备页立即刷新每行音量（否则头 2 秒没有音量条）
     if (g_app.page == eui2::PAGE_DEVICES) RefreshDevVolumes();
     if (g_app.page == eui2::PAGE_MIXER)   RefreshMix();
@@ -3647,12 +3953,15 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     if (h.index < 0 || h.index >= (int)g_app.presets.size()) break;
     if (g_app.presets[h.index].builtin) break;
     std::wstring nm = g_app.presets[h.index].zh;
+    const std::string delId = "CUSTOM:" + Utf8FromWide(nm);
     g_app.presets.erase(g_app.presets.begin() + h.index);
     bool wasSel = (g_app.currentPreset == h.index);
     if (wasSel) g_app.currentPreset = -1;
     else if (g_app.currentPreset > h.index) g_app.currentPreset--;
+    for (auto& e : g_eqStore) if (e.presetSel == delId) e.presetSel.clear();
     eposfx::SaveCustomPresets(g_app.presets);
     if (wasSel) SavePresetSelection();
+    else EqStoreSave();
     Log(L"preset: deleted custom '%ls'", nm.c_str());
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
     break;
@@ -3660,14 +3969,10 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
 
   case eui2::CID_PRESET_BASE: {
     if (h.index < 0 || h.index >= (int)g_app.presets.size()) break;
-    eposfx::ApplyPresetTo(g_app.presets[h.index], g_app.sound);
-    g_app.currentPreset = h.index;
-    // 自定义预设会带麦克风侧；麦克风 EQ chip 的高亮跟着曲线走，别停在旧值
-    g_app.micPresetIdx = eui2::MatchMicPreset(g_app.sound.micEq);
-    g_panel.sound = g_app.sound;     // 同步旧面板状态
-    ApplySoundToDevice2();
-    SavePresetSelection();
-    Log(L"sound: preset applied -> %ls", g_app.presets[h.index].key.c_str());
+    if (g_eqBufKey.empty()) SyncEqTarget();
+    const std::wstring tkey = g_eqBufKey;
+    ApplyPresetToEqTarget(tkey, h.index);
+    Log(L"sound: preset applied -> %ls (device=%ls)", g_app.presets[h.index].key.c_str(), tkey.c_str());
     break;
   }
 
@@ -3781,8 +4086,8 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = 0.0;
       g_app.currentPreset = -1;
       g_panel.sound = g_app.sound;
-      ApplySoundToDevice2();
-      Log(L"sound: speaker EQ cleared (flat)");
+      CommitActiveEq();
+      Log(L"sound: speaker EQ cleared (flat, device=%ls)", g_eqBufKey.c_str());
       break;
     }
     case eui2::ACT_EQ_TEST: {
@@ -3794,6 +4099,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       g_app.page = eui2::PAGE_EQ;
       g_app.scroll.offset = 0;
       g_app.contentOffset = 0;
+      SyncEqTarget();
       Log(L"sound: banner -> equalizer page");
       break;
     }
@@ -3801,6 +4107,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
       g_app.page = eui2::PAGE_SOUND;
       g_app.scroll.offset = 0;
       g_app.contentOffset = 0;
+      SyncEqTarget();
       Log(L"equalizer: hero -> sound page");
       break;
     }
@@ -3837,6 +4144,8 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
     case eui2::ACT_CAPTURE: {
       eposfx::SoundState cap;
       if (eposfx::CaptureFromLog(kGsLog, cap)) {
+        double keep[9];
+        for (int i = 0; i < 9; i++) keep[i] = g_app.sound.speakerEq[i];
         for (int i = 0; i < 9; i++) {
           g_app.sound.speakerEq[i] = cap.speakerEq[i];
           g_app.sound.micEq[i]     = cap.micEq[i];
@@ -3844,8 +4153,17 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
         if (cap.reverb >= 0) g_app.sound.reverb = cap.reverb;
         if (cap.noiseGate >= 0) g_app.sound.noiseGate = cap.noiseGate;
         g_app.currentPreset = -1;
-        g_panel.sound = g_app.sound;
-        ApplySoundToDevice2();
+        if (g_eqBufKey == kEposEqKey) {
+          g_panel.sound = g_app.sound;
+          CommitActiveEq();          // 捕获的是 EPOS 耳机曲线 → 写入 EPOS 设备条目并推送
+        } else {
+          double* ceq = EqStoreEnsure(kEposEqKey).eq;
+          for (int i = 0; i < 9; i++) ceq[i] = cap.speakerEq[i];
+          EqStoreEnsure(kEposEqKey).presetSel.clear();
+          for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = keep[i];   // 缓冲属于别的设备
+          EqStoreSave();
+          ApplySoundToDevice2();
+        }
         Log(L"sound: captured curve from Gaming Suite log");
       } else {
         MessageBoxW(nullptr,
@@ -3877,6 +4195,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
               // 手动切换 → 固定到该设备（不再修改/持久化「自动切换」开关）
               g_pinOutputId = ep.id;
               g_app.currentOutputId = ep.id;
+              SyncEqTarget();   // 切输出 → 编辑曲线跟着换到新设备的独立曲线
               Log(L"output: switched to %ls (pinned to this device)", ep.name.c_str());
             }
             RefreshDevVolumes();
@@ -3970,6 +4289,7 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
         g_app.page = eui2::PAGE_DEVICES;
         g_app.devTab = 0;               // 输出设备在播放页
         g_app.contentOffset = 0;
+        SyncEqTarget();
         RefreshDevVolumes();            // 立即出音量条，不等 2s 定时器
       }
       break;
@@ -4118,16 +4438,25 @@ static void NewUiOnClick(const eui2::HitInfo& h, POINT p) {
 static void SyncSoundFromDevice() {
   if (g_app.selectedDevice < 0 || g_app.selectedDevice >= (int)g_app.devices.size()) return;
   const eposdev::DeviceInfo& d = g_app.devices[g_app.selectedDevice];
+  // 回读的是 EPOS 耳机的状态：写入 EPOS 设备条目；编辑缓冲若正代表别的设备则不动它的曲线
+  EqDevEntry& ce = EqStoreEnsure(kEposEqKey);
   for (int i = 0; i < 9; i++) {
-    g_app.sound.speakerEq[i] = d.speakerEq[i];
-    g_app.sound.micEq[i]     = d.micEq[i];
+    ce.eq[i] = d.speakerEq[i];
+    g_app.sound.micEq[i] = d.micEq[i];
   }
+  ce.presetSel.clear();     // 让高亮按曲线反推
+  EqStoreSave();
   g_app.sound.reverb      = d.reverbLevel * 100.0;
   g_app.sound.noiseGate   = d.noiseGateLevel * 100.0;
   g_app.sound.directSound = d.directSoundEnabled;
   g_app.sound.voiceEnhance= d.micEqEnabled;
   g_app.sound.sideToneLevel = (d.sideToneGain >= 0) ? d.sideToneGain : 0;
   g_app.sound.clamp();
+  if (g_eqBufKey == kEposEqKey) {
+    for (int i = 0; i < 9; i++) g_app.sound.speakerEq[i] = ce.eq[i];
+    g_app.currentPreset = EqMatchPresetCurve(ce.eq, "");
+    g_panel.currentPreset = g_app.currentPreset;
+  }
   g_panel.sound = g_app.sound;
 }
 
@@ -4195,6 +4524,7 @@ static void PollDeviceList() {
     if (eui2::PageNeedsEpos(g_app.page)) {
       g_app.page = eui2::PAGE_OVERVIEW;
       g_app.contentOffset = 0;
+      SyncEqTarget();
       InvalidateRect(g_hwnd, nullptr, FALSE);
     }
     return;
@@ -4262,58 +4592,41 @@ static void PollDeviceList() {
   g_app.serviceOk = true;
 }
 
-// 通用输出 EQ 同步：按"目标设备名 + 当前 9 段曲线"签名重写 Equalizer APO include 文件（不变则跳过）。
-// 曲线是共享的（EPOS 耳机 DSP 与非 EPOS APO 用同一份）：
-//   - 当前默认输出是 APO 可处理的设备（Realtek / 蓝牙等）→ 目标就是它；
-//   - 当前默认输出是 EPOS / 虚拟 / 被排除端点 → 沿用上一个真实目标继续同步，
-//     这样在 EPOS 下改曲线时 include 文件也保持最新（与设置/EPOS DSP 一致），
-//     不会出现"切到 EPOS 改曲线后 APO 文件还停在旧曲线"的错位。
-static std::wstring g_apoTarget;   // 最近一次 APO 同步的真实输出设备名
+// 通用输出 EQ 同步（每设备独立曲线）：把所有非 EPOS 且非平直的设备曲线写成多个
+// Device 块放进 eposwitch_eq.txt（一个文件可并列多台设备，各自只对自己生效）。
+// 签名 = 所有块的目标名 + 曲线 + preamp 余量；不变则跳过。
 static void SyncApoEq() {
   if (!g_app.setApoEq) return;
   if (!apoeq::Installed()) return;   // 已卸载/未装：不反复尝试写配置
-  const Endpoint* ep = nullptr;
-  for (auto& e : g_eps) if (e.id == g_app.currentOutputId) { ep = &e; break; }
-  if (!ep) return;
-  std::wstring target;
-  if (ep->kind == KIND_EPOS || ep->kind == KIND_VIRTUAL || ep->kind == KIND_EXCLUDED) {
-    if (g_apoTarget.empty()) {
-      // 刚启动时内存里没有上次目标：从 include 文件读回 Device 目标并在当前端点里找回原名
-      std::wstring tok = apoeq::ReadEqFileDevice();
-      if (tok.empty()) return;
-      for (auto& e : g_eps)
-        if (e.kind != KIND_EPOS && e.kind != KIND_VIRTUAL && e.kind != KIND_EXCLUDED &&
-            apoeq::NormalizeDeviceToken(e.name) == tok) { g_apoTarget = e.name; break; }
-      if (g_apoTarget.empty()) return;
-    }
-    bool exists = false;
-    for (auto& e : g_eps)
-      if (e.name == g_apoTarget && e.kind != KIND_EPOS && e.kind != KIND_VIRTUAL &&
-          e.kind != KIND_EXCLUDED) { exists = true; break; }
-    if (!exists) return;            // 上一个目标已不在了：不往不存在的设备写
-    target = g_apoTarget;
-  } else {
-    target = ep->name;
-    g_apoTarget = target;
-  }
-  std::wstring sig = target + L"|";
-  for (int i = 0; i < 9; i++) {
-    wchar_t b[24];
-    swprintf(b, 24, L"%.1f,", g_app.sound.speakerEq[i] * 100.0);
-    sig += b;
-  }
-  // config.txt 里已有 preamp 余量变了（例如用户改了默认 -6 dB）也要重算/重写 preamp
-  {
+  std::vector<std::pair<std::wstring, std::array<double, 9>>> devs;
+  std::wstring sig;
+  for (const auto& e : g_eqStore) {
+    if (e.key == kEposEqKey) continue;
+    if (EqIsFlat(e.eq)) continue;
+    std::array<double, 9> arr;
+    for (int i = 0; i < 9; i++) arr[i] = e.eq[i];
+    devs.emplace_back(e.key, arr);
     wchar_t b[32];
-    swprintf(b, 32, L"|hr%.1f", apoeq::BasePreampHeadroomDb(target) * 10.0);
+    sig += e.key + L"|";
+    for (int i = 0; i < 9; i++) {
+      swprintf(b, 32, L"%.1f,", e.eq[i] * 100.0);
+      sig += b;
+    }
+    swprintf(b, 32, L"|hr%.1f;", apoeq::BasePreampHeadroomDb(e.key) * 10.0);
     sig += b;
   }
   if (sig == g_apoLastSig) return;
-  std::string cfg = apoeq::BuildEqConfig(target, g_app.sound.speakerEq);
+  std::string cfg = apoeq::BuildEqConfigMulti(devs);
   std::wstring err;
   if (apoeq::WriteEqFile(cfg, err)) {
     g_apoLastSig = sig;
-    Log(L"apo: synced [%ls]", target.c_str());
+    if (devs.empty()) {
+      Log(L"apo: synced (no device curve)");
+    } else {
+      std::wstring names;
+      for (size_t i = 0; i < devs.size(); i++) { if (i) names += L" | "; names += devs[i].first; }
+      Log(L"apo: synced [%ls]", names.c_str());
+    }
   } else {
     static std::wstring lastErr;
     if (err != lastErr) { lastErr = err; Log(L"apo: write failed: %ls", err.c_str()); }
@@ -5466,7 +5779,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (g_eqDrag >= 0) {
           g_eqDrag = -1;
           ReleaseCapture();
-          ApplySoundToDevice2();
+          g_panel.sound = g_app.sound;
+          CommitActiveEq();            // 写入当前编辑设备的独立曲线并推硬件
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (g_volDrag >= 0) {
@@ -5535,6 +5849,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         for (size_t k = 0; k < vis.size(); k++) if (vis[k]->id == cur) { i = (k + 1) % vis.size(); break; }
         if (g_audio.SetDefault(vis[i]->id)) {
           g_app.currentOutputId = vis[i]->id;
+          SyncEqTarget();
           Log(L"hotkey: output -> %ls", vis[i]->name.c_str());
           TrayBalloon(g_app.english ? L"Output device" : L"播放设备",
                       vis[i]->name.c_str(), NIIF_INFO);
@@ -5554,14 +5869,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       }
       case HK_CYCLE_EQ: {
         if (g_app.presets.empty()) break;
+        const std::wstring tkey = EqDefaultTargetKey();
+        if (tkey.empty()) break;
         int n = (int)g_app.presets.size();
-        int next = (g_app.currentPreset + 1) % n;
-        g_app.presets[next].ApplyTo(g_app.sound);
-        g_app.currentPreset = next;
-        g_panel.sound = g_app.sound;
-        ApplySoundToDevice2();
-        SavePresetSelection();
-        Log(L"hotkey: preset -> %ls", g_app.presets[next].key.c_str());
+        int cur = -1;
+        if (auto* c = EqStoreFind(tkey)) cur = EqMatchPresetCurve(c->eq, c->presetSel);
+        int next = (cur + 1) % n;
+        ApplyPresetToEqTarget(tkey, next);
+        Log(L"hotkey: preset -> %ls (device=%ls)", g_app.presets[next].key.c_str(), tkey.c_str());
         TrayBalloon(g_app.english ? L"EQ preset" : L"EQ 预设",
                     (g_app.english ? g_app.presets[next].en : g_app.presets[next].zh).c_str(),
                     NIIF_INFO);
@@ -5770,6 +6085,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         g_app.captureEndpoints = &g_epc;
         g_app.currentOutputId = g_audio.DefaultId(eConsole);
         g_app.currentInputId  = g_audio.DefaultId(eConsole, true);
+        SyncEqTarget();   // 默认输出 / EPOS 上下线 / 页面切换后，编辑缓冲跟着切到对应设备的曲线
         // 当前默认输出是否真的挂了 Equalizer APO（决定"已生效"徽标是否可信）
         {
           bool hk = apoeq::Installed() && apoeq::EndpointHasApo(g_app.currentOutputId);
@@ -5830,6 +6146,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       // 退出前把还没落盘的音效/预设选择刷下去（防抖窗口内点「退出」不丢状态）
       if (g_soundDirtyAt) {
         g_soundDirtyAt = 0;
+        EqFlushBufferToStore();
+        EqStoreSave();
         SaveSettings(CurrentSettings());
       }
       PostQuitMessage(0);
@@ -6041,6 +6359,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR lpCmdLine, int) {
         if (g_eps[i].kind != KIND_EXCLUDED)
           g_app.epHooked[i] = apoeq::EndpointHasApo(g_eps[i].id) ? 1 : 0;
   }
+  SyncEqTarget();   // 按当前默认输出加载对应设备的独立曲线（首次升级时在此迁移旧共享曲线）
   ApplyTopMost(g_app.setAlwaysOnTop);
   // ★ 静默启动：设置项独立控制（对所有启动方式生效）；--silent / --minimized 仍可强制
   const bool silentStart = argSilent || g_app.setSilentStart;

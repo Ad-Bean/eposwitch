@@ -38,16 +38,16 @@ executable, no installer, no driver, no runtime dependencies.
   instead of pointing to a setting that does not exist. Configurable 16 kHz devices still
   get the "switch to 48 kHz in Windows" hint.
 - **Generic output EQ (Equalizer APO)** — for outputs that are not the EPOS headset
-  (wired IEMs on the motherboard jack, speakers): the same 9-band speaker EQ is bridged
-  into Equalizer APO through a managed `Include: eposwitch_eq.txt`, scoped with
-  `Device:` to the current default output. It lives on its own **Equalizer** page in
+  (wired IEMs on the motherboard jack, speakers): each output's own 9-band speaker curve
+  is bridged into Equalizer APO through a managed `Include: eposwitch_eq.txt`, with one
+  `Device:` block per non-flat output. It lives on its own **Equalizer** page in
   the sidebar (no longer buried in Settings):
   - status hero — not installed / off / **active on the current output** / **EPOS output
     (handled by the headset DSP, APO bypassed)** / output not hooked, with the one
     contextual next-step button;
-  - the 9-band curve and preset chips, shared with the Sound page and editable right
-    there (drag a band, pick a preset, reset to flat) — changes rewrite the APO config
-    live;
+  - the 9-band curve and preset chips for the current default output, editable right
+    there (drag a band, pick a preset, reset to flat) — changes rewrite that device's
+    curve and the APO config live;
   - **Outputs** — every playback endpoint with its real per-endpoint hook state
     ("Hooked / Not hooked / Headset DSP"), read from each endpoint's `FxProperties`;
   - **Equalizer APO management** — download-and-install (built in, fetches the official
@@ -60,7 +60,7 @@ executable, no installer, no driver, no runtime dependencies.
   the captured curve to tell you whether the EQ is actually in effect (and reports max
   deviation in dB). Off by default; disabling clears the include file. It only loads a
   single 9-band GraphicEQ per stream — a few biquads, no convolution, negligible CPU.
-  The selected preset is saved and restored across restarts.
+  Each device's selected preset is saved and restored across restarts.
   **Important:** Equalizer APO only loads into endpoints ticked in its *Device Selector*
   (the APO is registered per endpoint). If the current default output (e.g. a Bluetooth
   A2DP headphone) was not ticked there, the EQ does not take effect — the sound-page
@@ -68,18 +68,23 @@ executable, no installer, no driver, no runtime dependencies.
   with a hint to tick it in Device Selector and reboot; clicking that banner jumps
   straight to the Equalizer page. Prefer the stereo A2DP endpoint; don't use the
   Hands-Free (HFP) telephony endpoint.
-  **One shared curve, not per-device EQ:** `speaker_eq` is a single 9-band curve. While
-  the EPOS headset is online it receives that curve through its own DSP; APO gets the
-  same curve in `Device: <current default output>` so only the current default non-EPOS
-  output executes it (other hooked outputs stay flat until selected). The Outputs list
-  shows per-endpoint hook state, not separate curves.
-  When the EPOS headset is the active default output, the Equalizer page says so in the
-  hero ("Handled by the EPOS headset · APO bypassed") with an **Open Sound page** button;
-  the curve/preset editor there still edits the shared curve live on the headset DSP,
-  but **Verify EQ** is disabled (loopback cannot measure the headset DSP) with an
-  explanation line. The APO include file is kept in sync with the shared curve (target
-  recovered from the file after restart), so switching to a hooked output takes effect
-  right away.
+  **Per-device curves (not one shared curve):** every playback output has its own 9-band
+  curve and selected preset, stored in `device_eq.txt` (one line per device:
+  `key|preset_sel|eq9`; `@epos` for the headset, the endpoint name for APO outputs).
+  The editor always targets the device you are controlling: the Sound page edits the
+  EPOS headset while it is online (otherwise the current default output); the Equalizer
+  page always edits the current default output. Switching default output, plugging the
+  headset in/out or changing pages swaps the editor to that device's curve and preset
+  highlight without touching the others. The APO include holds one `Device:` block per
+  non-flat output, so wired (Realtek), Bluetooth and the EPOS headset keep independent
+  curves at the same time. Upgrading from the old single-curve version migrates once:
+  the EPOS headset and the non-EPOS outputs that were actually hooked inherit the old
+  curve, other outputs start flat. Tray/hotkey/rule presets act on the current default
+  output's device, and leaving a rule restores that device's curve, preset and EPOS
+  effects. When the EPOS headset is the active default output, the Equalizer page hero
+  explains that its EQ runs in the headset DSP with an **Open Sound page** button, and
+  **Verify EQ** is disabled (loopback cannot measure the headset DSP) with an
+  explanation line.
 - **Autostart & silent start (two separate options)** — `Launch at sign-in` writes the
   Windows Run entry `"<path>\eposwitch.exe" --autostart`; the separate `Silent start`
   option (`silent_start`, on by default) decides whether a launch stays in the tray

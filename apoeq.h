@@ -11,6 +11,8 @@
 #include <shellapi.h>
 #include <string>
 #include <vector>
+#include <array>
+#include <utility>
 #include <cstdio>
 #include <cmath>
 #include <cwchar>
@@ -293,8 +295,8 @@ inline std::wstring NormalizeDeviceToken(const std::wstring& device) {
   return t;
 }
 
-// 读回 eposwitch_eq.txt 里当前写的 Device 目标（已规范化）；读不到/为空文件返回空。
-// 用途：启动时默认输出就是 EPOS 耳机时，恢复"上次的 APO 目标"，让共享曲线继续同步。
+// 读回 eposwitch_eq.txt 里最后写的 Device 目标（已规范化）；读不到/为空文件返回空。
+// 仅用于旧版单曲线升级时的迁移：判断升级前 APO 实际作用在哪台输出上。
 inline std::wstring ReadEqFileDevice() {
   std::string raw;
   if (!ReadAll(ConfigDir() + L"\\eposwitch_eq.txt", raw)) return L"";
@@ -321,18 +323,16 @@ inline std::wstring ReadEqFileDevice() {
   return L"";
 }
 
-// 由 9 段 dB 曲线生成 Equalizer APO 配置文本。
-// 频段与 eui2 的 9 段 EQ 标签一致：32/64/125/250/500/1k/2k/4k/8k Hz。
-// device 为空时写空文件（相当于关闭我们对任何设备的处理）。
+// 一个设备的作用块：Device: <名> + Preamp + 9 段 GraphicEQ + Device: all 复位。
 // ★ Device 语义（官方文档）：`Device:` 之后的所有命令只对匹配设备生效；模式由空格分
 //   的词组成，每个词都要出现在 "<设备名> <连接名> <GUID>" 里。我们写完整端点名，并
 //   在文件末尾补 `Device: all` 把作用域复位，避免影响 config.txt 在 Include 之后的行。
-inline std::string BuildEqConfig(const std::wstring& device, const double eq[9]) {
-  if (device.empty() || !eq) return "# eposwitch: no active generic output EQ (off)\r\n";
+inline std::string BuildEqBlock(const std::wstring& device, const double eq[9]) {
+  if (device.empty() || !eq) return std::string();
   double mx = 0.0;
   for (int i = 0; i < 9; i++) if (eq[i] > mx) mx = eq[i];
   char b[192];
-  std::string out = "# managed by eposwitch (generic output EQ) - do not edit\r\n";
+  std::string out;
   std::wstring dev = NormalizeDeviceToken(device);
   int wn = ::WideCharToMultiByte(CP_UTF8, 0, dev.c_str(), (int)dev.size(), nullptr, 0, nullptr, nullptr);
   std::string devu((size_t)(wn > 0 ? wn : 0), '\0');
@@ -362,6 +362,24 @@ inline std::string BuildEqConfig(const std::wstring& device, const double eq[9])
   }
   out += "\r\n";
   out += "Device: all\r\n";   // 作用域复位：不影响 config.txt 中 Include 之后的内容
+  return out;
+}
+
+// 由 9 段 dB 曲线生成单设备 Equalizer APO 配置文本（兼容旧调用/测试）。
+// 频段与 eui2 的 9 段 EQ 标签一致：32/64/125/250/500/1k/2k/4k/8k Hz。
+inline std::string BuildEqConfig(const std::wstring& device, const double eq[9]) {
+  if (device.empty() || !eq) return "# eposwitch: no active generic output EQ (off)\r\n";
+  return "# managed by eposwitch (generic output EQ) - do not edit\r\n" + BuildEqBlock(device, eq);
+}
+
+// 多设备配置：每个输出一份独立曲线 → 每台一个 Device 块，同一文件里并列。
+// 只有写了块的设备会执行处理；其他已挂载的输出直通（平直）。
+// devices 为空 → 空生效文件（关闭所有通用输出 EQ）。
+inline std::string BuildEqConfigMulti(
+    const std::vector<std::pair<std::wstring, std::array<double, 9>>>& devices) {
+  if (devices.empty()) return "# eposwitch: no active generic output EQ (off)\r\n";
+  std::string out = "# managed by eposwitch (generic output EQ) - do not edit\r\n";
+  for (const auto& d : devices) out += BuildEqBlock(d.first, d.second.data());
   return out;
 }
 

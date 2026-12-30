@@ -635,8 +635,8 @@ inline void DrawSound(Graphics& g, AppState& st) {
         wchar_t line[512];
         if (st.setApoEq && hooked) {
             swprintf(line, 512,
-                     st.T(L"当前作用于 %ls · 所有应用全局生效，改预设 / 拖曲线即时写入",
-                          L"Active on %ls · system-wide, preset and curve edits apply live"),
+                     st.T(L"当前作用于 %ls · 该输出的独立曲线，所有应用生效，改预设 / 拖曲线即时写入",
+                          L"Active on %ls · this output's own curve, system-wide, edits apply live"),
                      outLabel);
         } else if (st.setApoEq) {
             swprintf(line, 512,
@@ -725,6 +725,28 @@ inline void DrawSound(Graphics& g, AppState& st) {
     // ---- 扬声器 EQ ----
     SectionTitle(g, (REAL)L.contentX, (REAL)(L.eqY - L.titleH + S(4)),
                  st.T(L"扬声器均衡器", L"Speaker equalizer"), fSec);
+    {
+        std::wstring eqSub;
+        if (!genericSound) {
+            eqSub = st.T(L"EPOS 耳机独立曲线", L"EPOS headset curve");
+        } else {
+            std::wstring outN;
+            if (st.endpoints)
+                for (const auto& ep : *st.endpoints)
+                    if (ep.id == st.currentOutputId) { outN = ep.name; break; }
+            eqSub = outN.empty()
+                  ? st.T(L"当前输出独立曲线", L"Per-device curve")
+                  : (std::wstring(st.T(L"独立曲线 · 仅作用于 ", L"Per-device curve · ")) + outN);
+        }
+        StringFormat sfR; sfR.SetAlignment(StringAlignmentFar); sfR.SetLineAlignment(StringAlignmentCenter);
+        sfR.SetTrimming(StringTrimmingEllipsisCharacter); sfR.SetFormatFlags(StringFormatFlagsNoWrap);
+        SolidBrush brR(t.textFaint);
+        Font fR = MakeF(S(10));
+        g.DrawString(eqSub.c_str(), -1, &fR,
+                     RectF((REAL)L.contentX + (REAL)S(120), (REAL)(L.eqY - L.titleH),
+                           (REAL)L.contentW - (REAL)S(120), (REAL)L.titleH),
+                     &sfR, &brR);
+    }
 
     RectF eq((REAL)L.contentX, (REAL)L.eqY, (REAL)L.contentW, (REAL)L.eqH);
     FillRound(g, eq, (REAL)10, t.surface);
@@ -2150,21 +2172,21 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
         switch (state) {
         case 0:
             title = st.T(L"Equalizer APO 未安装", L"Equalizer APO is not installed");
-            desc = st.T(L"Equalizer APO 是免费开源的系统级音频处理组件。安装并启用后，本程序会把「声音」页的 9 段 EQ 曲线应用到有线耳机、蓝牙耳机、主板声卡等非 EPOS 输出，对所有应用生效。",
-                        L"Equalizer APO is a free, open-source system audio processor. Once installed and enabled, this app bridges the 9-band EQ curve from the Sound page to non-EPOS outputs (wired, Bluetooth, motherboard audio) for all apps.");
+            desc = st.T(L"Equalizer APO 是免费开源的系统级音频处理组件。安装并启用后，每个非 EPOS 输出（有线、蓝牙、主板声卡）各有自己的 9 段曲线，经它对所有应用生效。",
+                        L"Equalizer APO is a free, open-source system audio processor. Once installed and enabled, each non-EPOS output (wired, Bluetooth, motherboard audio) gets its own 9-band curve applied through it to all apps.");
             break;
         case 1:
             title = st.T(L"通用输出 EQ 未启用", L"Generic output EQ is off");
-            desc = st.T(L"Equalizer APO 已安装。启用后，「声音」页的 9 段 EQ 曲线会自动应用到当前默认输出（非 EPOS 输出）；EPOS 耳机始终由耳机 DSP 处理，不经过 APO。",
-                        L"Equalizer APO is installed. When enabled, the 9-band EQ curve from the Sound page is applied to the current default output (non-EPOS). The EPOS headset always uses its own DSP and bypasses APO.");
+            desc = st.T(L"Equalizer APO 已安装。启用后，各非 EPOS 输出按自己的独立曲线生效；EPOS 耳机始终由耳机 DSP 处理，不经过 APO。",
+                        L"Equalizer APO is installed. When enabled, every non-EPOS output follows its own curve; the EPOS headset always uses its own DSP and bypasses APO.");
             break;
         case 2:
             title = st.T(L"通用输出 EQ 已生效", L"Generic output EQ is active");
-            desc = st.T(L"Equalizer APO 正在当前输出上实时处理所有应用的声音。曲线与「声音」页共用：切换预设或拖动曲线会立即重写配置，无需重启。",
-                        L"Equalizer APO is processing all system audio on the current output. The curve is shared with the Sound page: changing presets or dragging bands rewrites the config live, no reboot needed.");
+            desc = st.T(L"Equalizer APO 正在当前输出上实时处理所有应用的声音。这是该输出自己的独立曲线：切换预设或拖动曲线会立即重写配置，无需重启。",
+                        L"Equalizer APO is processing all system audio on the current output. This is this output's own curve: changing presets or dragging bands rewrites the config live, no reboot needed.");
             if (st.eposOnline)
-                desc += st.T(L" EPOS 耳机在线时也接收同一份曲线（由耳机 DSP 执行）。",
-                             L" The EPOS headset also receives the same curve while online (executed by its DSP).");
+                desc += st.T(L" EPOS 耳机保留自己的曲线（由耳机 DSP 执行），不受这里改动影响。",
+                             L" The EPOS headset keeps its own curve (run by its DSP) and is not affected by edits here.");
             break;
         case 3:
             title = st.T(L"由 EPOS 耳机处理 · 不经过 APO", L"Handled by the EPOS headset · APO bypassed");
@@ -2172,11 +2194,11 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
                 desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。需要给有线 / 蓝牙 / 主板声卡调 EQ 时，再在下方安装 Equalizer APO。",
                             L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. Install Equalizer APO below if you later want EQ on wired / Bluetooth / motherboard outputs.");
             } else if (!st.setApoEq) {
-                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。通用输出 EQ 未启用；启用后，切换到已挂载的输出时 APO 会接管同一份曲线。",
-                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. Generic output EQ is off; once enabled, APO takes over the same curve when you switch to a hooked output.");
+                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。通用输出 EQ 未启用；启用后，各外接输出会按各自的独立曲线生效。",
+                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. Generic output EQ is off; once enabled, each external output uses its own curve.");
             } else {
-                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。同一份 9 段曲线会在你切换到下面已挂载的输出（如主板声卡 / 蓝牙）时由 APO 自动接管。",
-                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. The same 9-band curve is applied by APO as soon as you switch to a hooked output below (motherboard audio / Bluetooth).");
+                desc = st.T(L"当前默认输出是 EPOS 耳机：EQ 走耳机自己的 DSP（在「声音」页调整），不经过 Equalizer APO。每个外接输出各存自己的 9 段曲线，切换到下面已挂载的输出时由 APO 按那台设备的曲线处理。",
+                            L"The current default output is the EPOS headset: its EQ runs in the headset DSP (Sound page) and bypasses Equalizer APO. Each external output has its own 9-band curve; APO applies that device's curve when you switch to a hooked output below.");
             }
             break;
         default:
@@ -2219,13 +2241,13 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
     {
         const wchar_t* curveSub = L"";
         if (curEpos)
-            curveSub = st.T(L"全设备共享 · 正在写入 EPOS 耳机 DSP", L"Shared by all outputs · live to EPOS headset DSP");
+            curveSub = st.T(L"独立曲线 · 正在写入 EPOS 耳机 DSP", L"Per-device curve · live to EPOS headset DSP");
         else if (!inst || !st.setApoEq)
-            curveSub = st.T(L"全设备共享 · 通用输出 EQ 未开启", L"Shared by all outputs · generic output EQ is off");
+            curveSub = st.T(L"独立曲线 · 通用输出 EQ 未开启", L"Per-device curve · generic output EQ is off");
         else if (hooked)
-            curveSub = st.T(L"全设备共享 · 经 APO 实时作用于当前输出", L"Shared by all outputs · live via APO on current output");
+            curveSub = st.T(L"独立曲线 · 经 APO 实时作用于当前输出", L"Per-device curve · live via APO on current output");
         else
-            curveSub = st.T(L"全设备共享 · 当前输出未挂载 APO，暂未生效", L"Shared by all outputs · current output not hooked (not applied)");
+            curveSub = st.T(L"独立曲线 · 当前输出未挂载 APO，暂未生效", L"Per-device curve · current output not hooked (not applied)");
         TextRightVC(g, RectF((REAL)L.contentX, (REAL)L.eqpCurveTitleY, (REAL)L.contentW, (REAL)L.titleH),
                     curveSub, MakeF(S(10)), t.textFaint, S(0));
     }
@@ -2341,8 +2363,8 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
         FillRound(g, card, (REAL)10, t.surface);
         StrokeRound(g, card, (REAL)10, t.border, 1.0f);
         TextLeftVC(g, RectF(card.X + (REAL)S(14), card.Y, card.Width - (REAL)S(28), (REAL)L.eqpOutHdrH),
-                   st.T(L"只有已挂载的输出能执行 APO；同一份共享曲线只作用于当前默认输出。EPOS 耳机始终走耳机 DSP。",
-                        L"Hooked outputs only; the shared curve applies to the current default output; EPOS uses its own DSP."),
+                   st.T(L"每个输出各有独立曲线（这里只显示 APO 挂载状态）；只有已挂载的才能执行 APO。EPOS 耳机始终走耳机 DSP。",
+                        L"Each output has its own curve (hook state shown here); only hooked ones run APO. EPOS always uses its own DSP."),
                    MakeF(S(10)), t.textFaint, S(0));
 
         int y = (int)card.Y + L.eqpOutHdrH;
@@ -2432,8 +2454,8 @@ inline void DrawEqPage(Graphics& g, AppState& st) {
         TextLeft(g, card.X + (REAL)S(32), card.Y + (REAL)S(11), title, MakeF(S(13), true), inst ? t.text : t.warn);
 
         if (inst) {
-            para(st.T(L"已安装：9 段曲线通过 Equalizer APO 桥接到已挂载的非 EPOS 输出；每个输出需先在 Device Selector 勾选，改动后可能需要重启。",
-                      L"Installed: the 9-band curve is bridged through Equalizer APO to hooked non-EPOS outputs. Each output must be ticked in Device Selector first; a reboot may be needed after changes."),
+            para(st.T(L"已安装：各输出的独立曲线通过 Equalizer APO 桥接到已挂载的非 EPOS 输出；每台设备需先在 Device Selector 勾选，改动后可能需要重启。",
+                      L"Installed: each output's own curve is bridged through Equalizer APO to hooked non-EPOS outputs. Each device must be ticked in Device Selector first; a reboot may be needed after changes."),
                  card.X + (REAL)S(16), card.Y + (REAL)S(36), card.Width - (REAL)S(32), (REAL)S(38),
                  MakeF(S(11)), t.textDim);
         } else {
